@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MSE 播放器</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:#0b0d10;color:#e6edf3;font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+  display:flex;flex-direction:column;overflow:hidden;-webkit-user-select:none;user-select:none}
+#tag{font-size:10px;line-height:1.7;color:#8b98a9;border:1px solid #2c3644;border-radius:999px;
+  padding:0 8px;white-space:nowrap;flex:none;cursor:pointer}
+#tag.mse{color:#7ee2a8;border-color:#1f5137;background:#0f2418}
+#tag.native{color:#f0b429;border-color:#4d3c12;background:#241d0b}
+#stage{position:relative;flex:1;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#stage video{width:100%;height:100%;object-fit:contain;background:#000;display:block}
+#paused{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:14px;background:rgba(0,0,0,.45);cursor:pointer;z-index:5}
+#paused .circle{width:78px;height:78px;border-radius:50%;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.3);
+  display:flex;align-items:center;justify-content:center;font-size:30px;padding-left:6px}
+#paused:hover .circle{background:rgba(255,255,255,.24)}
+#paused .txt{color:#dfe7ef;font-size:13px}
+#busy{position:absolute;right:14px;top:14px;z-index:6;font-size:12px;color:#cdd9e5;background:rgba(0,0,0,.55);
+  border:1px solid rgba(255,255,255,.15);border-radius:999px;padding:4px 12px}
+#toast{position:absolute;left:50%;top:14px;transform:translateX(-50%);z-index:7;background:rgba(0,0,0,.72);
+  border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:7px 16px;font-size:13px;max-width:80%;
+  text-align:center;color:#e6edf3}
+#bar{background:linear-gradient(180deg,rgba(18,22,28,0) 0%,#12161c 38%);padding:0 14px 10px}
+#timeline{position:relative;height:18px;cursor:pointer;touch-action:none}
+#rail{position:absolute;left:0;right:0;top:7px;height:4px;border-radius:2px;background:#2a3340}
+#buf{position:absolute;left:0;top:7px;height:4px;border-radius:2px;background:#3f4c5e;width:0}
+#played{position:absolute;left:0;top:7px;height:4px;border-radius:2px;background:#4c8dff;width:0}
+#knob{position:absolute;top:2px;width:14px;height:14px;margin-left:-7px;border-radius:50%;background:#fff;
+  box-shadow:0 0 0 3px rgba(76,141,255,.35);left:0;pointer-events:none}
+#hover{position:absolute;top:-22px;font-size:11px;color:#cdd9e5;background:rgba(0,0,0,.7);border-radius:4px;
+  padding:1px 6px;transform:translateX(-50%);display:none;pointer-events:none;white-space:nowrap}
+#controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;row-gap:4px}
+@media(max-width:760px){
+  #controls button{padding:5px 6px}
+  #clock{padding:0 2px}
+}
+#controls button{background:none;border:1px solid transparent;color:#e6edf3;border-radius:6px;padding:5px 9px;
+  font-size:13px;cursor:pointer;white-space:nowrap}
+#controls button:hover{background:#1b2430;border-color:#2c3644}
+#controls button.on{color:#7ee2a8}
+#controls button.ico{display:flex;align-items:center;justify-content:center;padding:6px 8px}
+#controls button svg{width:22px;height:22px;display:block}
+#clock{font-variant-numeric:tabular-nums;color:#cdd9e5;font-size:12px;padding:0 6px;white-space:nowrap}
+#spacer{flex:1}
+#stats{display:flex;align-items:center;gap:8px;font-size:11px;color:#7d8896;padding:6px 2px 0}
+#err{position:absolute;inset:0;background:rgba(8,10,13,.92);display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:14px;padding:24px;text-align:center;z-index:9}
+#err h2{margin:0;font-size:16px;color:#ffb4a8}
+#err p{margin:0;color:#a9b6c4;font-size:13px;max-width:640px;word-break:break-all}
+#err .row{display:flex;gap:10px}
+#err button{background:#1b2430;border:1px solid #2c3644;color:#e6edf3;border-radius:6px;padding:7px 14px;cursor:pointer;font-size:13px}
+#err button.primary{background:#2563eb;border-color:#2563eb}
+[hidden]{display:none !important}
+#hint{display:flex;align-items:center;gap:10px;padding:6px 14px;background:#241d0b;border-bottom:1px solid #4d3c12;
+  color:#f0b429;font-size:12px}
+#hintText{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#hint a{color:#f0b429;text-decoration:none;border:1px solid #4d3c12;border-radius:6px;padding:2px 8px;white-space:nowrap}
+#hint a:hover{background:#33280e}
+#diag{position:fixed;left:0;right:0;bottom:0;max-height:45%;overflow:auto;margin:0;padding:10px 14px;z-index:95;
+  background:rgba(0,0,0,.92);color:#9fe3b8;font:11px/1.6 Consolas,monospace;white-space:pre-wrap;border-top:1px solid #2c3644}
+#selftest{position:fixed;left:0;bottom:0;z-index:99;background:#000;color:#7ee2a8;font:11px monospace;
+  padding:6px;max-width:100%;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="hint" hidden>
+  <span id="hintText"></span>
+  <a id="hintDiag" href="javascript:void(0)">诊断</a>
+  <a id="hintClose" href="javascript:void(0)" title="关闭提示">×</a>
+</div>
+<div id="stage">
+  <video id="v" playsinline preload="auto"></video>
+  <div id="paused" hidden>
+    <div class="circle">▶</div>
+    <div class="txt" id="pausedText">点击播放</div>
+  </div>
+  <div id="busy" hidden>缓冲中…</div>
+  <div id="toast" hidden></div>
+  <div id="err" hidden>
+    <h2 id="errTitle">播放失败</h2>
+    <p id="errMsg"></p>
+    <div class="row">
+      <button id="errNative">用原生播放器打开</button>
+      <button id="errRetry" class="primary">重试</button>
+    </div>
+  </div>
+</div>
+<div id="bar">
+  <div id="timeline">
+    <div id="rail"></div>
+    <div id="buf"></div>
+    <div id="played"></div>
+    <div id="knob"></div>
+    <div id="hover"></div>
+  </div>
+  <div id="controls">
+    <button id="play" class="ico" title="播放/暂停（空格）"></button>
+    <button id="back10" class="ico" title="后退 10 秒（←）"></button>
+    <button id="fwd10" class="ico" title="前进 10 秒（→）"></button>
+    <span id="clock">00:00 / 00:00</span>
+    <span id="spacer"></span>
+    <button id="pip" class="ico" title="画中画"></button>
+    <button id="fs" class="ico" title="全屏（F）"></button>
+  </div>
+  <div id="stats"><span id="tag">MSE</span></div>
+</div>
+<pre id="selftest" hidden></pre>
+<pre id="diag" hidden></pre>
+<script>
+'use strict';
+var $ = function (id) { return document.getElementById(id); };
+var v = $('v');
+
+var P = new URLSearchParams(location.search);
+var filePath = P.get('path') || P.get('file') || '';
+var SERVER = (P.get('server') || P.get('s') || '').replace(/\/+$/, '');
+if (!SERVER) SERVER = (location.protocol === 'http:' || location.protocol === 'https:') ? location.origin : 'http://127.0.0.1:8787';
+function U(p) { return SERVER + p; }
+var SELF_TEST = P.get('selftest') === '1';
+/* 默认一律 MSE；只有显式加 player=ori 才直接进原生播放器 */
+var FORCE_NATIVE = P.get('player') === 'ori';
+
+var ICON_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.06-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"/></svg>';
+var ICON_PAUSE = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+var ICON_PIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="2"/><rect x="12" y="11" width="7.5" height="6.5" rx="1" fill="currentColor" stroke="none"/></svg>';
+var ICON_FS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+var ICON_BACK10 = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><text x="12.3" y="15.4" text-anchor="middle" font-size="7.6" font-weight="700" fill="currentColor" stroke="none">10</text></svg>';
+var ICON_FWD10 = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><text x="11.7" y="15.4" text-anchor="middle" font-size="7.6" font-weight="700" fill="currentColor" stroke="none">10</text></svg>';
+
+var info = null;
+var mode = 'mse';
+var nativeMode = false;
+/* iOS 17.1+ 的 Safari 没有 MediaSource，只有 ManagedMediaSource；能拿到哪个用哪个 */
+var MSE_CTOR = window.MediaSource || window.ManagedMediaSource || null;
+/* 只有 ManagedMediaSource 时（iPhone/iPad），必须关掉遥控播放，否则 sourceopen 不触发、永远停在缓冲中 */
+var IS_MANAGED = !window.MediaSource && !!window.ManagedMediaSource;
+var ms = null;
+var sesId = 0;
+var tracks = [];
+var segSec = 4;
+var targetBuf = 8;
+var pendingSeek = 0;
+var rebuildPending = false;
+var mseRetries = 0;
+var dragging = false;
+var toastTimer = null;
+var stallTimer = null;
+/* 诊断面板用的实时计数 */
+var diagStats = { segs: 0, bytes: 0, ms: 0, waits: 0 };
+
+function enc(s) { return encodeURIComponent(s); }
+function sleep(ms2) { return new Promise(function (r) { setTimeout(r, ms2); }); }
+function fmtTime(t) {
+  if (!isFinite(t) || t < 0) t = 0;
+  var h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = Math.floor(t % 60);
+  function p(n) { return n < 10 ? '0' + n : '' + n; }
+  return (h ? h + ':' : '') + p(m) + ':' + p(s);
+}
+function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+
+function toast(msg, ms2) {
+  var el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { el.hidden = true; }, ms2 || 2600);
+}
+
+function fail(title, msg) {
+  $('errTitle').textContent = title;
+  $('errMsg').textContent = msg || '';
+  $('err').hidden = false;
+  $('busy').hidden = true;
+}
+
+function retry() {
+  $('err').hidden = true;
+  if (info && info.mse) { nativeMode = false; mseStart(pendingSeek || 0); }
+  else nativeStart(pendingSeek || 0);
+}
+
+/* ---------- 媒体信息 ---------- */
+
+/* 超时包装：请求卡住时给明确提示，而不是永远转圈 */
+function withTimeout(promise, ms, what) {
+  var timer;
+  var timeout = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      reject(new Error((what || '请求') + '超时（' + Math.round(ms / 1000) + ' 秒没有任何响应）'));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).then(function (v) { clearTimeout(timer); return v; },
+    function (e) { clearTimeout(timer); throw e; });
+}
+
+function loadInfo() {
+  var name = filePath.split('/').pop() || filePath;
+  document.title = name;
+  if (!filePath) { fail('参数缺失', '地址里没有 path 参数'); return; }
+
+  $('busy').hidden = false;
+  $('busy').textContent = '正在获取媒体信息…';
+  withTimeout(fetch(U('/api/media?path=' + enc(filePath))), 15000, '获取媒体信息')
+    .then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.ok) { fail('无法读取媒体信息', d.error || '未知错误'); return; }
+      info = d;
+      segSec = d.segSeconds || 4;
+      targetBuf = d.targetBuffer || 8;
+      initTracks();
+    }).catch(function (e) {
+      fail('无法读取媒体信息', String(e && e.message || e));
+    });
+}
+
+function initTracks() {
+  var vTrack = null, aTrack = null;
+  for (var i = 0; i < info.tracks.length; i++) {
+    if (info.tracks[i].kind === 'video' && !vTrack) vTrack = info.tracks[i];
+    if (info.tracks[i].kind === 'audio' && !aTrack) aTrack = info.tracks[i];
+  }
+  var canMse = !!MSE_CTOR && (!!vTrack || !!aTrack);
+  if (!FORCE_NATIVE && info.mse && canMse) {
+    /* 默认走 MSE：
+       HEVC 等硬解编码的 isTypeSupported 在首次查询时可能返回 false（解码器还没初始化），
+       直接真正建 SourceBuffer 更准；确实不支持时 append 会报错，自动回退原生播放器。 */
+    mode = 'mse';
+    $('tag').textContent = 'MSE';
+    $('tag').className = 'mse';
+    mseRetries = 0;
+    mseStart(0);
+  } else {
+    var why = info.reason || '';
+    if (!FORCE_NATIVE && info.mse && !canMse) why = '当前浏览器没有 MediaSource（部分 App 内置浏览器/WebView、旧版 Safari），只能用原生播放器';
+    if (FORCE_NATIVE) why = '';
+    nativeStart(0, why);
+  }
+}
+
+/* ---------- MSE 引擎 ---------- */
+
+function teardown() {
+  sesId++;
+  tracks.forEach(function (t) {
+    if (!t.sb) return;
+    try { t.sb.abort(); } catch (e) {}
+  });
+  tracks = [];
+  if (ms) {
+    try { if (ms.readyState === 'open') ms.endOfStream(); } catch (e) {}
+    ms = null;
+  }
+  try { if (v.src) URL.revokeObjectURL(v.src); } catch (e) {}
+}
+
+function mseStart(at) {
+  teardown();
+  nativeMode = false;
+  pendingSeek = at || 0;
+  rebuildPending = true;
+  var myId = sesId;
+  ms = new MSE_CTOR();
+  v.controls = false;
+  /* ManagedMediaSource 要求先禁用遥控播放（AirPlay），否则媒体管道不会打开 */
+  if (IS_MANAGED) { try { v.disableRemotePlayback = true; } catch (e) {} }
+  v.removeAttribute('src');
+  v.src = URL.createObjectURL(ms);
+  $('paused').hidden = true;
+  $('busy').hidden = false;
+  $('busy').textContent = at > 0.05 ? ('正在跳转到 ' + fmtTime(at) + '…') : '正在初始化播放器…';
+  $('tag').textContent = 'MSE';
+  $('tag').className = 'mse';
+
+  ms.addEventListener('sourceopen', function () {
+    if (myId !== sesId) return;
+    try { ms.duration = info.duration; } catch (e) {}
+    buildBuffers(myId, at || 0);
+  }, { once: true });
+}
+
+function buildBuffers(myId, at) {
+  var order = [];
+  var vt = null, atr = null;
+  for (var i = 0; i < info.tracks.length; i++) {
+    var t = info.tracks[i];
+    if (t.kind === 'video' && !vt) vt = t;
+    if (t.kind === 'audio' && !atr) atr = t;
+  }
+  if (vt) order.push(vt);
+  if (atr) order.push(atr);
+
+  var made = [];
+  for (var j = 0; j < order.length; j++) {
+    var src = order[j];
+    var sb;
+    try { sb = ms.addSourceBuffer(src.mime); }
+    catch (e) { retryMse(myId, at, src, e); return; }
+    made.push(makeTrack(src, sb, myId));
+  }
+  tracks = made;
+  for (var k = 0; k < tracks.length; k++) runTrack(myId, tracks[k], at);
+}
+
+/* 单条轨的 SourceBuffer 包装（注意：必须用函数参数固定 src/sb，
+   否则 for 循环里的 var 会被后续迭代覆盖，报错时归错轨） */
+function makeTrack(src, sb, myId) {
+  var tr = { info: src, sb: sb, next: null, first: true, doomed: false };
+  sb.addEventListener('error', function () {
+    onFatal(myId, 'MSE 解码失败（' + src.kind + ' / ' + src.codec + '），已切换原生播放器');
+  });
+  return tr;
+}
+
+/* Edge/Windows 上 HEVC 等硬件解码器要异步初始化，页面刚打开时 addSourceBuffer
+   可能暂时报 unsupported；稍等重试即可成功，重试 2 次仍失败再回退原生播放器 */
+function retryMse(myId, at, src, err) {
+  if (myId !== sesId) return;
+  mseRetries++;
+  if (mseRetries <= 2) {
+    $('busy').hidden = false;
+    $('busy').textContent = '正在初始化解码器…';
+    setTimeout(function () {
+      if (myId !== sesId) return;
+      mseStart(at);
+    }, 700 * mseRetries);
+    return;
+  }
+  $('busy').textContent = '缓冲中…';
+  onFatal(myId, '当前浏览器无法用 MSE 解码该编码（' + src.codec + '），已切换原生播放器');
+}
+
+function bufferedEnd() {
+  var b = v.buffered;
+  var end = 0;
+  for (var i = 0; i < b.length; i++) end = Math.max(end, b.end(i));
+  return end;
+}
+
+function bufferedAhead() {
+  var b = v.buffered, t = v.currentTime, end = 0;
+  for (var i = 0; i < b.length; i++) if (b.end(i) >= t) end = Math.max(end, b.end(i));
+  return end - t;
+}
+function coveredAt(t) {
+  var b = v.buffered;
+  for (var i = 0; i < b.length; i++) if (t >= b.start(i) - 0.05 && t <= b.end(i)) return true;
+  return false;
+}
+
+function appendBuf(sb, data) {
+  return new Promise(function (resolve, reject) {
+    if (sb.updating) { reject(new Error('SourceBuffer 忙')); return; }
+    function ok() { cleanup(); resolve(); }
+    function bad() {
+      cleanup();
+      var e = new Error('SourceBuffer 错误');
+      if (sb.error) e.message = 'SourceBuffer 错误：' + sb.error.message;
+      reject(e);
+    }
+    function cleanup() {
+      sb.removeEventListener('updateend', ok);
+      sb.removeEventListener('error', bad);
+    }
+    sb.addEventListener('updateend', ok);
+    sb.addEventListener('error', bad);
+    try { sb.appendBuffer(data); }
+    catch (e) { cleanup(); reject(e); }
+  });
+}
+
+function fetchBuf(url) {
+  return fetch(url, { cache: 'no-store' }).then(function (r) {
+    if (!r.ok) return r.json().then(function (d) { throw new Error(d.error || ('HTTP ' + r.status)); },
+      function () { throw new Error('HTTP ' + r.status); });
+    var next = r.headers.get('X-Seg-Next');
+    return r.arrayBuffer().then(function (buf) {
+      return { buf: buf, next: next === null ? null : parseInt(next, 10) };
+    });
+  });
+}
+
+async function runTrack(myId, tr, at) {
+  /* 片长上限按体积压：一片最多约 12MB。
+     码率高时（比如 77 Mbps 的 4K）自动收缩到 1 秒左右，
+     避免一次 append 几十 MB 造成媒体线程停顿（表现为“每片卡一下”）。 */
+  var maxDur = Math.min(6, Math.max(1, Math.round((12 * 1024 * 1024 * 8 / (info.bitrate || 6000000)) * 2) / 2));
+  var dur = Math.min(segSec, 2, maxDur);
+  var segCount = 0;
+  try {
+    var init = await withTimeout(
+      fetch(U('/api/mse/init?path=' + enc(filePath) + '&t=' + tr.info.index), { cache: 'no-store' }),
+      15000, '获取初始化段');
+    if (!init.ok) throw new Error('init 段获取失败（HTTP ' + init.status + '）');
+    var initBuf = await init.arrayBuffer();
+    if (myId !== sesId) return;
+    await appendBuf(tr.sb, initBuf);
+    if (myId !== sesId) return;
+
+    while (myId === sesId && !tr.doomed) {
+      if (tr.next !== null && tr.next >= tr.info.count) break;
+      while (myId === sesId && bufferedAhead() > targetBuf) await sleep(180);
+      if (myId !== sesId) return;
+
+      segCount++;
+      // 只在真的卡住（提示条已经显示）时才更新文字，正常播放时不打扰
+      if (!nativeMode && tr.info.kind === 'video' && !$('busy').hidden) {
+        $('busy').textContent = '正在下载第 ' + segCount + ' 个分片…';
+      }
+      var url = U('/api/mse/seg?path=' + enc(filePath) + '&t=' + tr.info.index + '&dur=' + dur);
+      if (tr.next === null) {
+        url += '&from=' + at.toFixed(3) + '&key=' + (tr.info.kind === 'video' && at > 0.05 ? '1' : '0');
+      } else {
+        url += '&si=' + tr.next;
+      }
+      var seg, tStart = performance.now();
+      try {
+        seg = await fetchBuf(url);
+      } catch (e) {
+        if (e && e.name === 'QuotaExceededError') { evict(); await sleep(120); continue; }
+        throw e;
+      }
+      if (myId !== sesId) return;
+      try {
+        await appendBuf(tr.sb, seg.buf);
+      } catch (e) {
+        if (e && e.name === 'QuotaExceededError') { evict(); await sleep(150); continue; }
+        throw e;
+      }
+      // 按实际下载耗时自适应片长：慢则缩短（最低 1s），快则拉长，但不超过 maxDur（体积上限）
+      var cost = (performance.now() - tStart) / 1000;
+      if (cost > 3) dur = Math.max(1, dur - 1);
+      else if (cost < 0.8) dur = Math.min(maxDur, dur + 0.5);
+      tr.lastBytes = seg.buf.byteLength;
+      tr.lastMs = Math.round(cost * 1000);
+      tr.segs = segCount;
+      diagStats.segs = segCount;
+      diagStats.bytes = seg.buf.byteLength;
+      diagStats.ms = Math.round(cost * 1000);
+      tr.next = seg.next;
+      if (tr.next === null) tr.next = tr.info.count;
+      if (tr.info.kind === 'video' && tr.first) {
+        tr.first = false;
+        if (at > 0.05) {
+          try { v.currentTime = at; } catch (e) {}
+        }
+        rebuildPending = false;
+        $('busy').hidden = true;
+        tryPlay();
+      }
+    }
+    if (myId === sesId && tr.next !== null && tr.next >= tr.info.count && ms) {
+      var allDone = tracks.every(function (x) { return x.next === null || x.next >= x.info.count; });
+      if (allDone) { try { ms.endOfStream(); } catch (e) {} }
+    }
+  } catch (e) {
+    onFatal(myId, 'MSE 播放失败：' + (e && e.message || e));
+  }
+}
+
+function evict() {
+  tracks.forEach(function (tr) {
+    if (!tr.sb || tr.sb.updating) return;
+    var b = tr.sb.buffered;
+    if (!b.length) return;
+    var from = b.start(0);
+    var keep = Math.max(from, v.currentTime - 12);
+    if (keep - from > 6) {
+      try { tr.sb.remove(0, keep); } catch (e) {}
+    }
+  });
+}
+
+function onFatal(myId, msg) {
+  if (myId !== sesId) return;
+  if (nativeMode) return;
+  var at = currentPos();
+  toast(msg, 4000);
+  nativeStart(at, msg);
+}
+
+function tryPlay() {
+  var p = v.play();
+  if (p && p.catch) {
+    p.catch(function () {
+      $('paused').hidden = false;
+      $('pausedText').textContent = '点击播放（浏览器拦截了自动播放）';
+    });
+  }
+}
+
+/* ---------- 原生播放回退 ---------- */
+
+function nativeStart(at, reason) {
+  teardown();
+  nativeMode = true;
+  rebuildPending = false;
+  mode = 'native';
+  v.controls = true;
+  v.src = U('/raw?path=' + enc(filePath));
+  $('tag').textContent = '原生播放';
+  $('tag').className = 'native';
+  $('busy').hidden = true;
+  $('paused').hidden = true;
+  if (reason) { showHint(reason); toast(reason, 5000); }
+  if (at > 0.05) {
+    v.addEventListener('loadedmetadata', function once() {
+      v.removeEventListener('loadedmetadata', once);
+      try { v.currentTime = at; } catch (e) {}
+    });
+  }
+  tryPlay();
+}
+
+/* ---------- 回退原因提示 / 诊断信息 ---------- */
+
+function showHint(msg) {
+  if (!msg) return;
+  $('hintText').textContent = msg;
+  $('hintText').title = msg;
+  $('hint').hidden = false;
+}
+function hideHint() { $('hint').hidden = true; }
+
+function renderDiag() {
+  var out = [];
+  out.push('UA: ' + navigator.userAgent);
+  out.push('MediaSource: ' + (window.MediaSource ? '有' : '无') +
+    '   ManagedMediaSource: ' + (window.ManagedMediaSource ? '有' : '无') +
+    '   实际使用: ' + (MSE_CTOR ? (window.MediaSource ? 'MediaSource' : 'ManagedMediaSource') : '无'));
+  out.push('当前模式: ' + (nativeMode ? '原生播放' : 'MSE') +
+    '   readyState=' + v.readyState + '   videoWidth=' + v.videoWidth);
+  /* 实时指标：这三个数能判断「卡」到底是没数据还是 append 慢 */
+  var b = v.buffered, ranges = [];
+  for (var k = 0; k < b.length; k++) ranges.push(b.start(k).toFixed(1) + '-' + b.end(k).toFixed(1));
+  var q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+  out.push('实时: t=' + v.currentTime.toFixed(2) + 's   缓冲余量=' + bufferedAhead().toFixed(1) + 's   ' +
+    '区间=' + (ranges.length ? ranges.join(', ') : '空'));
+  out.push('分片: 已拉 ' + diagStats.segs + ' 个   最后一片 ' + fmtB(diagStats.bytes) + ' / ' + diagStats.ms + 'ms');
+  out.push('等待(waiting) ' + diagStats.waits + ' 次   ' +
+    (q ? ('解码帧 ' + q.totalVideoFrames + '，掉帧 ' + q.droppedVideoFrames) : ''));
+  if (info) {
+    out.push('文件: ' + info.name + '   容器=' + info.container + '   mse=' + info.mse +
+      '   码率 ' + (info.bitrate / 1e6).toFixed(2) + ' Mbps');
+    if (info.reason) out.push('服务端原因: ' + info.reason);
+    for (var i = 0; i < info.tracks.length; i++) {
+      var t = info.tracks[i];
+      var sup = 'n/a';
+      try { sup = (MSE_CTOR && MSE_CTOR.isTypeSupported) ? MSE_CTOR.isTypeSupported(t.mime) : false; }
+      catch (e) { sup = '抛异常'; }
+      out.push('轨道 ' + i + ' [' + t.kind + '] ' + t.codec + '  →  isTypeSupported=' + sup);
+    }
+  } else {
+    out.push('媒体信息还没加载完成');
+  }
+  if (!$('hint').hidden) out.push('回退原因: ' + $('hintText').textContent);
+  out.push('（点这个面板关闭）');
+  $('diag').textContent = out.join('\n');
+  $('diag').hidden = false;
+}
+
+var diagTimer = null;
+function toggleDiag() {
+  if (!$('diag').hidden) {
+    $('diag').hidden = true;
+    if (diagTimer) { clearInterval(diagTimer); diagTimer = null; }
+    return;
+  }
+  renderDiag();
+  if (!diagTimer) {
+    diagTimer = setInterval(function () {
+      if ($('diag').hidden) { clearInterval(diagTimer); diagTimer = null; return; }
+      renderDiag();
+    }, 1000);
+  }
+}
+
+function fmtB(n) {
+  if (!n) return '0B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + 'KB';
+  return (n / 1024 / 1024).toFixed(1) + 'MB';
+}
+
+/* ---------- 界面 ---------- */
+
+function paint() {
+  var dur = info ? info.duration : (isFinite(v.duration) ? v.duration : 0);
+  if (!dur) dur = 0;
+  /* 重建 MediaSource 期间 currentTime 会被清零，这里用 currentPos() 保持
+     “拖到哪里就停在哪里”，进度条不会先跳回开头 */
+  var t = currentPos();
+  var pct = dur ? clamp(t / dur * 100, 0, 100) : 0;
+  $('played').style.width = pct + '%';
+  $('knob').style.left = pct + '%';
+  var b = v.buffered, end = 0;
+  for (var i = 0; i < b.length; i++) end = Math.max(end, b.end(i));
+  $('buf').style.width = (dur ? clamp(end / dur * 100, 0, 100) : 0) + '%';
+  $('clock').textContent = fmtTime(t) + ' / ' + fmtTime(dur);
+  $('play').innerHTML = v.paused ? ICON_PLAY : ICON_PAUSE;
+}
+
+/* 重建 MediaSource 期间 currentTime 会被清零，这里记住「用户想去的目标」
+   避免连续按几次快进被算错 */
+function currentPos() {
+  if (!nativeMode && rebuildPending) return pendingSeek;
+  return v.currentTime || 0;
+}
+
+function seekTo(t) {
+  var dur = info ? info.duration : (isFinite(v.duration) ? v.duration : 0);
+  if (dur) t = clamp(t, 0, Math.max(0, dur - 0.15));
+  pendingSeek = t;
+  if (nativeMode) {
+    rebuildPending = false;
+    try { v.currentTime = t; } catch (e) {}
+    return;
+  }
+  if (coveredAt(t)) {
+    rebuildPending = false;
+    try { v.currentTime = t; } catch (e) {}
+    return;
+  }
+  mseStart(t);
+}
+
+function togglePlay() {
+  if (v.paused) tryPlay();
+  else v.pause();
+}
+
+function bindUI() {
+  $('play').innerHTML = ICON_PLAY;
+  $('back10').innerHTML = ICON_BACK10;
+  $('fwd10').innerHTML = ICON_FWD10;
+  $('pip').innerHTML = ICON_PIP;
+  $('fs').innerHTML = ICON_FS;
+  $('play').onclick = togglePlay;
+  $('back10').onclick = function () { seekTo(currentPos() - 10); };
+  $('fwd10').onclick = function () { seekTo(currentPos() + 10); };
+  $('pip').onclick = function () {
+    try {
+      if (document.pictureInPictureElement) document.exitPictureInPicture();
+      else if (v.requestPictureInPicture) v.requestPictureInPicture();
+      else toast('当前浏览器不支持画中画');
+    } catch (e) { toast('画中画失败：' + e.message); }
+  };
+  $('fs').onclick = function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if ($('stage').requestFullscreen) $('stage').requestFullscreen();
+    else toast('当前浏览器不支持全屏');
+  };
+  $('hintClose').onclick = hideHint;
+  $('hintDiag').onclick = toggleDiag;
+  /* 点进度条下方那个 MSE/原生播放 徽标即可开/关诊断面板（平板上没有控制台时用） */
+  $('tag').onclick = toggleDiag;
+  $('diag').onclick = toggleDiag;
+  $('errNative').onclick = function () { $('err').hidden = true; nativeStart(pendingSeek || 0); };
+  $('errRetry').onclick = function () { retry(); };
+
+  $('paused').onclick = function () { $('paused').hidden = true; tryPlay(); };
+  $('stage').addEventListener('dblclick', function () { $('fs').click(); });
+
+  var tl = $('timeline');
+  function ratio(ev) {
+    var r = tl.getBoundingClientRect();
+    return clamp((ev.clientX - r.left) / r.width, 0, 1);
+  }
+  tl.addEventListener('pointerdown', function (ev) {
+    dragging = true;
+    try { tl.setPointerCapture(ev.pointerId); } catch (e) {}
+    var dur = info ? info.duration : v.duration;
+    $('hover').style.display = 'block';
+    $('hover').style.left = (ratio(ev) * 100) + '%';
+    $('hover').textContent = fmtTime(ratio(ev) * (dur || 0));
+  });
+  tl.addEventListener('pointermove', function (ev) {
+    var dur = info ? info.duration : v.duration;
+    if (dragging) {
+      $('hover').style.display = 'block';
+      $('hover').style.left = (ratio(ev) * 100) + '%';
+      $('hover').textContent = fmtTime(ratio(ev) * (dur || 0));
+      $('played').style.width = (ratio(ev) * 100) + '%';
+      $('knob').style.left = (ratio(ev) * 100) + '%';
+    }
+  });
+  tl.addEventListener('pointerup', function (ev) {
+    if (!dragging) return;
+    dragging = false;
+    $('hover').style.display = 'none';
+    var dur = info ? info.duration : v.duration;
+    if (dur) seekTo(ratio(ev) * dur);
+    paint();
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+    var k = e.key;
+    if (k === ' ' || k === 'k' || k === 'K') { e.preventDefault(); togglePlay(); }
+    else if (k === 'ArrowLeft') { e.preventDefault(); seekTo(currentPos() - (e.shiftKey ? 30 : 5)); }
+    else if (k === 'ArrowRight') { e.preventDefault(); seekTo(currentPos() + (e.shiftKey ? 30 : 5)); }
+    else if (k === 'ArrowUp') { e.preventDefault(); v.volume = clamp(v.volume + 0.05, 0, 1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); v.volume = clamp(v.volume - 0.05, 0, 1); }
+    else if (k === 'f' || k === 'F') { $('fs').click(); }
+    else if (k === 'j' || k === 'J') { seekTo(currentPos() - 10); }
+    else if (k === 'l' || k === 'L') { seekTo(currentPos() + 10); }
+  });
+
+  v.addEventListener('timeupdate', function () { paint(); });
+  v.addEventListener('progress', paint);
+  v.addEventListener('play', function () { $('paused').hidden = true; paint(); });
+  v.addEventListener('pause', paint);
+  v.addEventListener('durationchange', paint);
+  v.addEventListener('ended', function () { paint(); });
+  v.addEventListener('waiting', function () { diagStats.waits++; if (!nativeMode) $('busy').hidden = false; });
+  v.addEventListener('playing', function () { $('busy').hidden = true; $('paused').hidden = true; if (!nativeMode) hideHint(); });
+  v.addEventListener('canplay', function () { $('busy').hidden = true; });
+  v.addEventListener('error', function () {
+    if (nativeMode && v.error) {
+      fail('无法播放', '浏览器无法解码该文件（' + (v.error.message || ('code ' + v.error.code)) + '）。可尝试下载到本地用 PotPlayer/VLC 打开。');
+    } else if (!nativeMode && v.error) {
+      nativeStart(v.currentTime || 0, 'MSE 解码失败，已回退原生播放');
+    }
+  });
+  setInterval(function () {
+    if (nativeMode) return;
+    if (!v.paused && bufferedAhead() < 0.6) $('busy').hidden = false;
+    if (bufferedAhead() > 26) evict();
+  }, 1500);
+}
+
+/* ---------- 自检（?selftest=1，便于无头浏览器验证） ---------- */
+
+function selfTest() {
+  setTimeout(function () {
+    var b = v.buffered, ranges = [];
+    for (var i = 0; i < b.length; i++) ranges.push(b.start(i).toFixed(2) + '-' + b.end(i).toFixed(2));
+    var lines = [
+      'mode=' + mode,
+      'native=' + nativeMode,
+      'readyState=' + v.readyState,
+      'networkState=' + v.networkState,
+      'paused=' + v.paused,
+      'currentTime=' + v.currentTime.toFixed(3),
+      'duration=' + (isFinite(v.duration) ? v.duration.toFixed(3) : 'NaN'),
+      'videoWidth=' + v.videoWidth,
+      'videoHeight=' + v.videoHeight,
+      'buffered=[' + ranges.join(',') + ']',
+      'error=' + (v.error ? (v.error.code + ' ' + v.error.message) : 'none'),
+      'tracks=' + tracks.length
+    ];
+    $('selftest').textContent = lines.join('\n');
+    $('selftest').hidden = false;
+    document.title = 'SELFTEST ' + (mode === 'mse' && v.readyState >= 2 && v.currentTime > 0.2 ? 'PASS' : 'CHECK');
+  }, 6000);
+}
+
+bindUI();
+loadInfo();
+if (SELF_TEST) selfTest();
+if (P.get('diag') === '1') setTimeout(toggleDiag, 900);
+</script>
+</body>
+</html>
