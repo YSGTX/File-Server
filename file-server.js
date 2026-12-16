@@ -38,15 +38,27 @@ const os     = require('os');
 const readline = require('readline');
 const { spawn } = require('child_process');
 
-const VERSION    = '1.5.0';
+const VERSION    = '1.6.3';
 const SCRIPT_DIR = __dirname;
 const CONFIG_PATH = path.join(SCRIPT_DIR, 'file-server.config.json');
 const LOG_PATH    = path.join(SCRIPT_DIR, 'file-server.log');
 const COOKIE_NAME = 'fsid';
 
-/* 默认账号：首次运行即可直接登录，登录后建议在网页里修改密码 */
+/* 默认登录账号（首次运行时密码随机生成，打印到终端） */
 const DEFAULT_USERNAME = 'admin';
-const DEFAULT_PASSWORD = 'zcy200710';
+/* 旧版（v1.5 及以前）写死的默认密码，只用于升级迁移时还原成明文 */
+const LEGACY_DEFAULT_PASSWORD = 'zcy200710';
+/* 可选主题（与前端 body.theme-* 一一对应） */
+const THEMES = new Set(['default', 'neu', 'minimal', 'brutalist', 'glass', 'skeuo', 'synth', 'cyber']);
+
+/* 随机初始密码（去掉易混淆字符） */
+function randomPassword(len) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const b = crypto.randomBytes(len);
+  let s = '';
+  for (let i = 0; i < len; i++) s += chars[b[i] % chars.length];
+  return s;
+}
 
 /* ---------------- 配置 ---------------- */
 
@@ -57,13 +69,16 @@ function defaultConfig() {
     // 监听地址：127.0.0.1 = 仅本机（经 nginx 反代对外），'0.0.0.0' = 所有网卡
     host: '127.0.0.1',
     port: 8787,
-    // 登录账号（单一共享账号；未设置密码时启用默认密码）
+    // 登录账号（单一共享账号）
     username: DEFAULT_USERNAME,
     salt: crypto.randomBytes(16).toString('hex'),
-    passwordHash: '',            // 空 = 启用默认密码（见 DEFAULT_PASSWORD）
-    passwordIsDefault: true,     // 当前是否仍是默认密码（用于页面提醒）
-    rootHistory: [],             // 网页里切换过的根目录历史（用于快速切换）
-    sessionDays: 7,              // 登录会话有效天数
+    password: '',               // 明文密码（passwordEncrypted=false 时使用）
+    passwordHash: '',           // 哈希密码（passwordEncrypted=true 时使用）
+    passwordEncrypted: false,   // false=明文存储；true=哈希存储（加密后无法找回明文）
+    rootHistory: [],            // 网页里切换过的根目录历史（用于快速切换）
+    sessionDays: 7,             // 登录会话有效天数
+    // 界面主题：default=基础，neu=软性拟态
+    theme: 'default',
     // 匿名用户是否可以直接访问媒体文件直链（视频/音频/图片）
     anonymousMedia: true,
     // 删除文件时是否送入系统回收站（仅 Windows；false = 直接永久删除）
@@ -80,31 +95,73 @@ let cfg = null;
 
 function loadConfig() {
   let c;
-  if (fs.existsSync(CONFIG_PATH)) {
+  const firstRun = !fs.existsSync(CONFIG_PATH);
+  if (firstRun) {
+    c = defaultConfig();
+    c.password = randomPassword(12);
+    c.passwordEncrypted = false;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2), 'utf8');
+    console.log('');
+    console.log('==========================================================');
+    console.log('  已生成初始登录密码（仅本次打印，请务必记下）：');
+    console.log('    账号：' + c.username);
+    console.log('    密码：' + c.password);
+    console.log('  之后可在网页「设置 → 修改密码」里更改。');
+    console.log('==========================================================');
+    console.log('');
+  } else {
     try {
       c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     } catch (e) {
       console.error('[配置错误] file-server.config.json 不是合法 JSON：' + e.message);
       process.exit(1);
     }
-  } else {
-    c = defaultConfig();
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2), 'utf8');
-    console.log('[初始化] 已生成默认配置：' + CONFIG_PATH);
   }
   const d = defaultConfig();
   for (const k of Object.keys(d)) if (!(k in c)) c[k] = d[k];
-  // 未设置密码（全新配置或旧版升级）→ 启用默认密码
-  if (!c.passwordHash) {
-    c.passwordHash = crypto.createHash('sha256').update(c.salt + ':' + DEFAULT_PASSWORD).digest('hex');
-    c.passwordIsDefault = true;
-    try { fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2), 'utf8'); } catch {}
+  // 迁移旧版字段
+  const legacyDefault = c.passwordIsDefault === true;
+  if ('passwordIsDefault' in c) delete c.passwordIsDefault;
+  if (legacyDefault && !c.password && c.passwordHash &&
+      hashWithSalt(c.salt, LEGACY_DEFAULT_PASSWORD) === c.passwordHash) {
+    // 旧版默认密码：直接转成明文存储（用户仍然用原来的密码登录）
+    c.password = LEGACY_DEFAULT_PASSWORD;
+    c.passwordHash = '';
+    c.passwordEncrypted = false;
+    console.log('[迁移] 检测到旧版默认密码，已转为明文存储：账号 ' + c.username + ' / 密码 ' + c.password);
   }
+  // 其它旧版配置只有 passwordHash → 视为加密存储，登录密码沿用旧的
+  if (!c.password && c.passwordHash) {
+    c.passwordEncrypted = true;
+    console.log('[迁移] 旧版配置只保存了密码哈希，已按加密存储处理（无法恢复明文）；');
+    console.log('       可登录后在「设置 → 安全」里输入当前密码改回明文，或运行 --set-password 重设。');
+  }
+  if (c.password && !c.passwordHash) c.passwordEncrypted = false;
+  if (!c.password && !c.passwordHash) {
+    c.password = randomPassword(12);
+    c.passwordEncrypted = false;
+    console.log('==========================================================');
+    console.log('  检测到配置没有密码，已生成新密码：' + c.password);
+    console.log('==========================================================');
+  }
+  // 把补全/迁移后的字段写回（保证新字段在配置文件里可见）
+  try { fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2), 'utf8'); } catch (e) {}
   return c;
 }
 
+function hashWithSalt(salt, pw) {
+  return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex');
+}
+
 function hashPassword(pw) {
-  return crypto.createHash('sha256').update(cfg.salt + ':' + pw).digest('hex');
+  return hashWithSalt(cfg.salt, pw);
+}
+
+/* 校验密码：按当前存储方式（明文 / 哈希）比较 */
+function verifyPassword(pw) {
+  if (typeof pw !== 'string') return false;
+  if (cfg.passwordEncrypted) return !!(cfg.passwordHash && safeEq(hashPassword(pw), cfg.passwordHash));
+  return !!(cfg.password && safeEq(pw, cfg.password));
 }
 
 function saveConfig() {
@@ -156,6 +213,17 @@ function viewKind(name) {
   if (e === '.md' || e === '.markdown') return 'md';
   if (e === '.json') return 'json';
   if (VIEW_TEXT_EXT.has(e)) return 'text';
+  return '';
+}
+
+/* 列表缩略图用的媒体类型 */
+const VIDEO_EXT = new Set(['.mp4','.mkv','.webm','.mov','.avi','.flv','.ts','.m4v','.wmv','.mpg','.mpeg','.3gp','.rmvb']);
+const AUDIO_EXT = new Set(['.mp3','.flac','.wav','.aac','.m4a','.ogg','.opus','.wma']);
+function mediaKind(name) {
+  const e = path.extname(name).toLowerCase();
+  if (VIDEO_EXT.has(e)) return 'video';
+  if (AUDIO_EXT.has(e)) return 'audio';
+  if (VIEW_IMAGE_EXT.has(e)) return 'image';
   return '';
 }
 
@@ -1038,11 +1106,12 @@ async function handleState(req, res) {
     rootName: path.basename(ROOT) || ROOT,   // 盘符根目录 basename 为空，回退完整路径
     anonymousMedia: !!cfg.anonymousMedia,
     recycleBin: !!(cfg.deleteToRecycleBin && process.platform === 'win32'),
+    theme: cfg.theme || 'default',
     version: VERSION
   };
   // 密码状态与根目录历史只告知已登录用户，不向匿名访客泄露
   if (logged) {
-    o.passwordIsDefault = !!cfg.passwordIsDefault;
+    o.passwordEncrypted = !!cfg.passwordEncrypted;
     o.root = ROOT;
     o.rootHistory = (cfg.rootHistory || []).slice(0, 12);
   }
@@ -1054,8 +1123,7 @@ async function handleLogin(req, res) {
   try { body = await readJson(req); }
   catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
   const ok = typeof body.username === 'string' && typeof body.password === 'string' &&
-    safeEq(body.username, cfg.username) && cfg.passwordHash &&
-    safeEq(hashPassword(body.password), cfg.passwordHash);
+    safeEq(body.username, cfg.username) && verifyPassword(body.password);
   if (!ok) {
     log('登录失败（账号：' + body.username + '）');
     return sendJson(res, 401, { ok: false, error: '用户名或密码错误' });
@@ -1079,22 +1147,57 @@ async function handlePassword(req, res) {
   try { body = await readJson(req); }
   catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
   const oldPw = body.oldPassword, newPw = body.newPassword;
-  if (typeof oldPw !== 'string' || !cfg.passwordHash ||
-      !safeEq(hashPassword(oldPw), cfg.passwordHash)) {
+  if (typeof oldPw !== 'string' || !verifyPassword(oldPw)) {
     log('修改密码失败：旧密码错误');
     return sendJson(res, 401, { ok: false, error: '旧密码错误' });
   }
   if (typeof newPw !== 'string' || newPw.length < 4 || newPw.length > 128) {
     return sendJson(res, 400, { ok: false, error: '新密码长度需在 4-128 位之间' });
   }
-  cfg.passwordHash = hashPassword(newPw);
-  cfg.passwordIsDefault = false;
+  // 按当前存储方式保存新密码
+  if (cfg.passwordEncrypted) { cfg.passwordHash = hashPassword(newPw); cfg.password = ''; }
+  else { cfg.password = newPw; cfg.passwordHash = ''; }
   saveConfig();
   // 改密后踢掉除当前会话外的所有旧会话
   const cur = getSessionToken(req);
   for (const k of sessions.keys()) if (k !== cur) sessions.delete(k);
   log('密码已通过网页修改');
   sendJson(res, 200, { ok: true });
+}
+
+/* 切换密码存储方式：明文 ↔ 加密（加密后无法找回明文） */
+async function handlePasswordMode(req, res) {
+  if (!isLoggedIn(req)) return sendJson(res, 401, { ok: false, error: '需要登录' });
+  let body;
+  try { body = await readJson(req); }
+  catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+
+  if (body.encrypt === true) {
+    if (cfg.passwordEncrypted) return sendJson(res, 400, { ok: false, error: '当前已经是加密存储' });
+    if (!cfg.password) return sendJson(res, 400, { ok: false, error: '当前没有明文密码，无法加密' });
+    cfg.passwordHash = hashPassword(cfg.password);
+    cfg.password = '';
+    cfg.passwordEncrypted = true;
+    saveConfig();
+    log('密码已切换为加密存储');
+    return sendJson(res, 200, { ok: true, encrypted: true });
+  }
+
+  if (body.encrypt === false) {
+    if (!cfg.passwordEncrypted) return sendJson(res, 400, { ok: false, error: '当前已经是明文存储' });
+    if (typeof body.password !== 'string' || !body.password) {
+      return sendJson(res, 400, { ok: false, error: '请先输入当前密码（用于改回明文存储）' });
+    }
+    if (!verifyPassword(body.password)) return sendJson(res, 401, { ok: false, error: '密码错误' });
+    cfg.password = body.password;
+    cfg.passwordHash = '';
+    cfg.passwordEncrypted = false;
+    saveConfig();
+    log('密码已切换为明文存储');
+    return sendJson(res, 200, { ok: true, encrypted: false });
+  }
+
+  return sendJson(res, 400, { ok: false, error: '参数错误' });
 }
 
 /* 切换根目录：仅登录用户；立即对所有请求（含匿名）生效 */
@@ -1121,47 +1224,65 @@ async function handleSetRoot(req, res) {
   sendJson(res, 200, { ok: true, root: abs });
 }
 
-/* 弹出 Windows 的「选择文件夹」对话框（在运行服务的这台电脑上显示），返回选中的路径 */
-function handlePickFolder(req, res) {
+/* 客户端目录选择器：列出某个绝对路径下的子目录（在点击的浏览器里展示，不弹服务器对话框） */
+async function handleBrowse(req, res, u) {
   if (!isLoggedIn(req)) return sendJson(res, 401, { ok: false, error: '需要登录' });
-  if (process.platform !== 'win32') {
-    return sendJson(res, 400, { ok: false, error: '只有 Windows 支持弹出资源管理器对话框' });
+  const p = (u.searchParams.get('path') || '').trim();
+  if (!p) return sendJson(res, 200, { ok: true, path: '', parent: null, dirs: [] });
+  if (!path.isAbsolute(p)) return sendJson(res, 400, { ok: false, error: '路径必须是绝对路径' });
+  const abs = path.resolve(p);
+  let st;
+  try { st = await fs.promises.stat(abs); }
+  catch { return sendJson(res, 404, { ok: false, error: '路径不存在' }); }
+  if (!st.isDirectory()) return sendJson(res, 400, { ok: false, error: '不是目录' });
+
+  let dirents;
+  try { dirents = await fs.promises.readdir(abs, { withFileTypes: true }); }
+  catch (e) { return sendJson(res, 500, { ok: false, error: '无法读取目录（可能没有权限）：' + e.message }); }
+
+  const dirs = [];
+  for (const d of dirents) {
+    if (!d.isDirectory()) continue;
+    // 跳过明显的系统隐藏目录，减少噪音
+    if (d.name.startsWith('$')) continue;
+    dirs.push({ name: d.name, path: path.join(abs, d.name) });
   }
-  const script = [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
-    "$d.Description = '选择要共享的根目录'",
-    '$d.ShowNewFolderButton = $true',
-    'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($d.SelectedPath) }'
-  ].join('; ');
-  let p;
-  try {
-    p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', script], { windowsHide: true });
-  } catch (e) {
-    return sendJson(res, 500, { ok: false, error: '无法启动对话框：' + e.message });
-  }
-  let out = '', err = '', done = false;
-  const finish = (obj) => {
-    if (done) return;
-    done = true;
-    clearTimeout(timer);
-    sendJson(res, obj.ok ? 200 : (obj.code || 500), obj);
-  };
-  const timer = setTimeout(() => {
-    try { p.kill(); } catch (e) {}
-    finish({ ok: false, code: 504, error: '等待选择超时（对话框可能没弹出来，或服务不是在桌面会话里运行）' });
-  }, 180000);
-  p.stdout.on('data', d => { out += d; });
-  p.stderr.on('data', d => { err += d; });
-  p.on('error', e => finish({ ok: false, code: 500, error: '无法启动对话框：' + e.message }));
-  p.on('close', code => {
-    const picked = out.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-    if (picked && path.isAbsolute(picked)) {
-      log('通过对话框选择目录：' + picked);
-      return finish({ ok: true, path: picked });
+  dirs.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+  const parent = path.dirname(abs);
+  const isRoot = parent === abs;
+  sendJson(res, 200, { ok: true, path: abs, parent: isRoot ? null : parent, dirs });
+}
+
+/* 列出可用的磁盘盘符（Windows）/ 根目录（其它平台） */
+function handleDrives(req, res) {
+  if (!isLoggedIn(req)) return sendJson(res, 401, { ok: false, error: '需要登录' });
+  const drives = [];
+  if (process.platform === 'win32') {
+    for (let i = 65; i <= 90; i++) {
+      const d = String.fromCharCode(i) + ':\\';
+      try { if (fs.existsSync(d)) drives.push(d); } catch (e) {}
     }
-    finish({ ok: false, code: 400, error: '没有选择目录' + (err ? '：' + err.trim().slice(0, 200) : '') });
-  });
+  } else {
+    drives.push('/');
+  }
+  sendJson(res, 200, { ok: true, drives });
+}
+
+/* 设置项：目前支持 theme（default / neu） */
+async function handleSettings(req, res) {
+  if (!isLoggedIn(req)) return sendJson(res, 401, { ok: false, error: '需要登录' });
+  let body;
+  try { body = await readJson(req); }
+  catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+  if (typeof body.theme === 'string') {
+    if (!THEMES.has(body.theme)) {
+      return sendJson(res, 400, { ok: false, error: '不支持的主题' });
+    }
+    cfg.theme = body.theme;
+    saveConfig();
+    return sendJson(res, 200, { ok: true, theme: cfg.theme });
+  }
+  return sendJson(res, 400, { ok: false, error: '没有可更新的设置项' });
 }
 
 async function handleList(req, res, u) {
@@ -1189,6 +1310,7 @@ async function handleList(req, res, u) {
     if (!entry.isDir) {
       entry.media = isMedia(d.name);
       entry.view = viewKind(d.name);
+      entry.kind = mediaKind(d.name);
     }
     entries.push(entry);
   }
@@ -1407,6 +1529,7 @@ async function handleMediaInfo(req, res, u) {
       ok: true, mse: false, name: m.name, fileSize: m.st.size,
       container: ext.replace('.', '').toUpperCase() || '未知',
       mime: mimeOf(m.name),
+      tracks: [], bitrate: 0, duration: 0,
       reason: '该文件不是标准 MP4/MOV，MSE 播放器暂不支持此容器（可用原生播放器打开）'
     });
   }
@@ -1489,6 +1612,7 @@ async function handleMseSeg(req, res, u) {
   }
 
   const body = Buffer.concat([seg.moof, seg.mdatHead, data]);
+  if (seg.count === 0) log('警告：分片样本数为 0（' + m.name + ' 轨道 ' + ti + '）');
   res.writeHead(200, Object.assign({
     'Content-Type': 'video/iso.segment',
     'Content-Length': body.length,
@@ -1501,6 +1625,34 @@ async function handleMseSeg(req, res, u) {
     'X-Seg-Bytes': String(seg.dataSize)
   }, CORS_MEDIA));
   res.end(body);
+}
+
+/* 远程自检：返回前 N 个分片的样本数/字节数，用来判断服务端分片是否正常
+   浏览器直接打开 /api/mse/probe?path=xxx.mp4&t=0&n=5 即可 */
+async function handleMseProbe(req, res, u) {
+  const m = await statMedia(u, req, res);
+  if (!m) return;
+  const model = getMp4Model(m.abs, m.st);
+  if (!model) return sendJsonCors(res, 200, { ok: false, error: '不是可重封装的 MP4' });
+  const ti = parseInt(u.searchParams.get('t') || '0', 10);
+  const track = model.tracks[ti];
+  if (!track) return sendJsonCors(res, 404, { ok: false, error: '轨道不存在' });
+  const n = Math.min(parseInt(u.searchParams.get('n') || '5', 10) || 5, 20);
+  const segments = [];
+  let si = null;
+  for (let i = 0; i < n; i++) {
+    const seg = buildMediaSegment(model, track, 0, { keyAligned: i === 0, maxSeconds: 2, startIndex: si, seq: i + 1 });
+    if (!seg) break;
+    segments.push({ start: +seg.start.toFixed(3), end: +seg.end.toFixed(3), count: seg.count, bytes: seg.dataSize, next: seg.nextIndex });
+    si = seg.nextIndex;
+    if (si >= track.count) break;
+  }
+  sendJsonCors(res, 200, {
+    ok: true,
+    track: { index: track.index, kind: track.type, codec: track.codec, count: track.count, bitrate: track.bitrate },
+    duration: model.duration,
+    segments
+  });
 }
 
 /* ---------------- 路由 ---------------- */
@@ -1625,6 +1777,14 @@ async function route(req, res) {
       if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
       return handlePassword(req, res);
 
+    case '/api/password/mode':
+      if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
+      return handlePasswordMode(req, res);
+
+    case '/api/settings':
+      if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
+      return handleSettings(req, res);
+
     case '/api/setroot':
       if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
       return handleSetRoot(req, res);
@@ -1633,9 +1793,13 @@ async function route(req, res) {
       if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
       return handleList(req, res, u);
 
-    case '/api/pickfolder':
-      if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
-      return handlePickFolder(req, res);
+    case '/api/drives':
+      if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
+      return handleDrives(req, res);
+
+    case '/api/browse':
+      if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
+      return handleBrowse(req, res, u);
 
     case '/api/media':
       if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
@@ -1648,6 +1812,10 @@ async function route(req, res) {
     case '/api/mse/seg':
       if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
       return handleMseSeg(req, res, u);
+
+    case '/api/mse/probe':
+      if (req.method !== 'GET') return sendText(res, 405, '方法不允许');
+      return handleMseProbe(req, res, u);
 
     case '/api/mkdir':
       if (req.method !== 'POST') return sendText(res, 405, '方法不允许');
@@ -1711,8 +1879,17 @@ tbody tr:hover{background:#f6f8fa}
 td.num,th.num{text-align:right;white-space:nowrap;color:#57606a}
 td.time,th.time{white-space:nowrap;color:#57606a}
 .dir{cursor:pointer;color:#24292f;font-weight:600}
-.dir:before{content:"📁 ";}
-.file:before{content:"📄 ";opacity:.6}
+/* ---- 列表缩略图 ---- */
+td.thumb,th.thumb{width:112px;padding:5px 8px 5px 12px}
+.th-box{width:96px;height:54px;border-radius:6px;overflow:hidden;position:relative;background:#eef1f4;
+  display:flex;align-items:center;justify-content:center;flex:none}
+.th-box .ico{line-height:0;opacity:1}
+.th-box img,.th-box .ph{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.th-box .ph{background-size:cover;background-position:center}
+.th-box.loaded .ico,.th-box.has .ico{display:none}
+.th-box svg{width:96px;height:54px;display:block}
+.th-box .dur{position:absolute;right:4px;bottom:3px;font-size:10px;line-height:1.5;color:#fff;
+  background:rgba(0,0,0,.62);padding:0 4px;border-radius:3px;z-index:2}
 a.act{color:#2563eb;text-decoration:none;cursor:pointer;margin-right:10px;white-space:nowrap}
 a.act:hover{text-decoration:underline}
 a.act.disabled{color:#9da6ae;cursor:not-allowed}
@@ -1726,16 +1903,266 @@ a.act.disabled{color:#9da6ae;cursor:not-allowed}
 #toast{position:fixed;top:70px;left:50%;transform:translateX(-50%);z-index:60;background:#1f2328;color:#fff;
   padding:8px 20px;border-radius:6px;font-size:13px;max-width:80vw}
 /* 播放改为独立页面（/play，MSE 播放器），主页不再内嵌播放器 */
-#loginModal,#passModal{position:fixed;inset:0;background:rgba(0,0,0,.45);align-items:center;justify-content:center;z-index:70}
+#loginModal,#passModal,#rootModal{position:fixed;inset:0;background:rgba(0,0,0,.45);align-items:center;justify-content:center;z-index:80}
 /* 注意：必须用 :not([hidden]) 控制 display，否则 display:flex 会覆盖 hidden 属性导致弹窗关不掉 */
-#loginModal:not([hidden]),#passModal:not([hidden]){display:flex}
+#loginModal:not([hidden]),#passModal:not([hidden]),#rootModal:not([hidden]){display:flex}
 .modal-card{background:#fff;border-radius:10px;padding:24px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.2)}
 #loginModal h2,#passModal h2{margin:0 0 16px;font-size:17px}
 #loginModal label,#passModal label{display:block;margin:10px 0 4px;font-size:13px;color:#57606a}
 #loginModal input,#passModal input{width:100%;padding:7px 10px;border:1px solid #d0d7de;border-radius:6px;font-size:14px}
 #loginModal .err,#passModal .err{color:#c0392b;font-size:13px;margin-top:8px;min-height:18px}
 #loginModal .row,#passModal .row{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
-@media(max-width:640px){td.time,th.time{display:none}}
+@media(max-width:640px){td.time,th.time{display:none}td.thumb,th.thumb{width:74px;padding:4px 6px 4px 8px}.th-box{width:64px;height:36px}.th-box svg{width:64px;height:36px}}
+/* 缩略图框跟随主题 */
+body.theme-neu .th-box{background:#e0e5ec}
+body.theme-minimal .th-box{background:#f6f6f6}
+body.theme-brutalist .th-box{background:#fff;border:4px solid #000;border-radius:0}
+body.theme-brutalist .th-box svg{width:88px;height:46px}
+body.theme-glass .th-box{background:rgba(255,255,255,.35);border:1px solid rgba(255,255,255,.5)}
+body.theme-skeuo .th-box{background:rgba(0,0,0,.35)}
+body.theme-synth .th-box{background:rgba(0,0,0,.45);border:1px solid rgba(41,240,255,.45)}
+body.theme-cyber .th-box{background:rgba(0,20,40,.6);border:1px solid rgba(0,255,255,.35)}
+/* ---- 设置面板 ---- */
+#settingsModal{position:fixed;inset:0;background:rgba(0,0,0,.45);align-items:center;justify-content:center;z-index:75}
+#settingsModal:not([hidden]){display:flex}
+.set-sec{border-top:1px solid #ebedf0;margin-top:14px;padding-top:12px}
+.set-sec h3{margin:0 0 8px;font-size:13px;color:#57606a;font-weight:600}
+.set-row{display:flex;align-items:center;gap:10px;margin:8px 0;flex-wrap:wrap}
+.set-row>span:first-child{color:#57606a;font-size:13px;min-width:64px}
+.theme-btn{padding:6px 14px}
+.theme-btn.on{outline:2px solid #2563eb}
+.theme-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;width:100%}
+/* 目录选择器 */
+#rootPicker{margin-top:10px;border:1px solid #d0d7de;border-radius:8px;padding:10px;background:#fafbfc;max-height:320px;overflow:auto}
+#rpDrives{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+#rpDrives button{padding:4px 10px}
+#rpCrumb{margin-bottom:8px;font-size:13px;word-break:break-all}
+#rpCrumb a{color:#2563eb;text-decoration:none;cursor:pointer}
+#rpCrumb .sep{color:#9da6ae;margin:0}
+#settingsModal .row,#rootModal .row{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+#rpDirs{display:flex;flex-wrap:wrap;gap:6px;max-height:200px;overflow:auto}
+#rpDirs button{text-align:left}
+.field{width:100%;padding:7px 10px;border:1px solid #d0d7de;border-radius:6px;font-size:14px}
+/* ---- 软性拟态主题（Neumorphism） ---- */
+body.theme-neu{background:#e0e5ec;color:#4a5568}
+body.theme-neu header{background:#e0e5ec;color:#3a4757;border-bottom:1px solid #d3dae4}
+body.theme-neu header h1{color:#3a4757}
+body.theme-neu #userState{color:#7b8794}
+body.theme-neu button{border:none;background:#e0e5ec;color:#4a5568;border-radius:16px;padding:6px 16px;
+  box-shadow:6px 6px 14px rgba(163,177,198,.55),-6px -6px 14px rgba(255,255,255,.85)}
+body.theme-neu button:hover{box-shadow:inset 4px 4px 10px rgba(163,177,198,.5),inset -4px -4px 10px rgba(255,255,255,.85)}
+body.theme-neu button.primary{color:#0f9d6e;background:#e0e5ec}
+body.theme-neu button.danger{color:#e06c75}
+body.theme-neu nav{background:#e0e5ec;border-bottom:1px solid #d3dae4}
+body.theme-neu nav a,body.theme-neu nav span{color:#4a5568}
+body.theme-neu #toolbar{background:#e0e5ec}
+body.theme-neu table{background:#e0e5ec;border:none;border-radius:24px;overflow:hidden;
+  box-shadow:12px 12px 26px rgba(163,177,198,.5),-12px -12px 26px rgba(255,255,255,.8)}
+body.theme-neu thead th{background:#e0e5ec;color:#7b8794;border-bottom:1px solid #d3dae4}
+body.theme-neu tbody td{border-bottom:1px solid #e7ebf1;color:#4a5568}
+body.theme-neu tbody tr:hover{background:#e0e5ec}
+body.theme-neu .dir{color:#3a4757}
+body.theme-neu a.act{color:#4a5568}
+body.theme-neu .modal-card{background:#e0e5ec;border-radius:26px;box-shadow:14px 14px 30px rgba(163,177,198,.6),-14px -14px 30px rgba(255,255,255,.85)}
+body.theme-neu .modal-card h2{color:#3a4757}
+body.theme-neu .modal-card h3{color:#7b8794}
+body.theme-neu .modal-card label{color:#7b8794}
+body.theme-neu input,body.theme-neu select,body.theme-neu .field{background:#e0e5ec;border:none;color:#4a5568;border-radius:14px;
+  box-shadow:inset 4px 4px 10px rgba(163,177,198,.5),inset -4px -4px 10px rgba(255,255,255,.85)}
+body.theme-neu #rootPicker{background:#e0e5ec;border:none;border-radius:16px;
+  box-shadow:inset 6px 6px 12px rgba(163,177,198,.5),inset -6px -6px 12px rgba(255,255,255,.8)}
+body.theme-neu #rpCrumb a{color:#4a5568}
+body.theme-neu #toast{background:#3a4757}
+body.theme-neu #progressBox{background:#e0e5ec;border:none;box-shadow:12px 12px 26px rgba(163,177,198,.5),-12px -12px 26px rgba(255,255,255,.85)}
+body.theme-neu .set-sec{border-top:1px solid #d3dae4}
+body.theme-neu .theme-btn.on{outline:2px solid #0f9d6e}
+/* ---- 极简主义 Minimalism ---- */
+body.theme-minimal{background:#fff;color:#111;font-family:"Helvetica Neue",Helvetica,Arial,"PingFang SC",sans-serif}
+body.theme-minimal header{background:#fff;color:#111;border-bottom:2px solid #111}
+body.theme-minimal header h1{color:#111;font-weight:800;letter-spacing:-.02em}
+body.theme-minimal #userState{color:#8a8a8a;letter-spacing:1px}
+body.theme-minimal button{border:1px solid #111;background:#fff;color:#111;border-radius:0;padding:5px 14px;letter-spacing:.5px}
+body.theme-minimal button:hover{background:#111;color:#fff}
+body.theme-minimal button.primary{background:#111;color:#fff;border-color:#111}
+body.theme-minimal button.primary:hover{background:#c7b9ff;color:#111;border-color:#c7b9ff}
+body.theme-minimal button.danger{color:#111;border-color:#111}
+body.theme-minimal nav{background:#fff;border-bottom:1px solid #e6e6e6}
+body.theme-minimal nav a,body.theme-minimal nav span{color:#111}
+body.theme-minimal nav a:hover{text-decoration:none;border-bottom:1px solid #111}
+body.theme-minimal #toolbar{background:#fff}
+body.theme-minimal table{background:#fff;border:1px solid #e6e6e6;border-radius:0}
+body.theme-minimal thead th{background:#fff;color:#8a8a8a;border-bottom:2px solid #111;letter-spacing:2px;text-transform:uppercase;font-size:11px}
+body.theme-minimal tbody td{border-bottom:1px solid #e6e6e6;color:#111}
+body.theme-minimal tbody tr:hover{background:#fafafa}
+body.theme-minimal .dir{color:#111;font-weight:600}
+body.theme-minimal a.act{color:#111;border-bottom:1px solid #e6e6e6}
+body.theme-minimal a.act:hover{text-decoration:none;border-bottom-color:#111}
+body.theme-minimal .modal-card{background:#fff;border-radius:0;border:1px solid #111;box-shadow:0 20px 60px rgba(0,0,0,.15)}
+body.theme-minimal .modal-card h2{color:#111;letter-spacing:-.01em}
+body.theme-minimal .modal-card h3{color:#8a8a8a;letter-spacing:2px;text-transform:uppercase;font-size:11px}
+body.theme-minimal .modal-card label{color:#8a8a8a}
+body.theme-minimal input,body.theme-minimal select,body.theme-minimal .field{background:#fff;border:1px solid #d8d8d8;border-radius:0;color:#111}
+body.theme-minimal #rootPicker{background:#fafafa;border:1px solid #e6e6e6;border-radius:0}
+body.theme-minimal #rpCrumb a{color:#111;text-decoration:underline}
+body.theme-minimal #toast{background:#111}
+body.theme-minimal #progressBox{background:#fff;border:1px solid #111;border-radius:0}
+body.theme-minimal .set-sec{border-top:1px solid #e6e6e6}
+body.theme-minimal .theme-btn.on{outline:2px solid #111}
+/* ---- 粗野主义 Brutalism ---- */
+body.theme-brutalist{background:#ffe94a;color:#000;font-family:"Courier New","Lucida Console",monospace;text-transform:uppercase}
+body.theme-brutalist header{background:#ffe94a;color:#000;border-bottom:8px solid #000}
+body.theme-brutalist header h1{color:#000;font-weight:900;letter-spacing:-2px}
+body.theme-brutalist #userState{color:#000;font-weight:900}
+body.theme-brutalist button{border:4px solid #000;background:#fff;color:#000;border-radius:0;padding:6px 14px;font-weight:900;box-shadow:4px 4px 0 #000}
+body.theme-brutalist button:hover{transform:translate(-2px,-2px);box-shadow:6px 6px 0 #000;background:#ffe94a}
+body.theme-brutalist button:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #000}
+body.theme-brutalist button.primary{background:#ff004d;color:#fff;border-color:#000}
+body.theme-brutalist button.danger{background:#fff;color:#000}
+body.theme-brutalist nav{background:#00a3ff;border-bottom:6px solid #000;border-top:6px solid #000}
+body.theme-brutalist nav a,body.theme-brutalist nav span{color:#000;font-weight:900}
+body.theme-brutalist #toolbar{background:#ffe94a;border-bottom:6px solid #000}
+body.theme-brutalist table{background:#fff;border:6px solid #000;border-radius:0;box-shadow:8px 8px 0 #000}
+body.theme-brutalist thead th{background:#ff004d;color:#fff;border-bottom:6px solid #000;font-weight:900;letter-spacing:2px}
+body.theme-brutalist tbody td{border-bottom:4px solid #000;color:#000}
+body.theme-brutalist tbody tr:hover{background:#a6ff00}
+body.theme-brutalist .dir{color:#000;font-weight:900}
+body.theme-brutalist a.act{color:#000;text-decoration:underline;font-weight:900}
+body.theme-brutalist .modal-card{background:#ffe94a;border:6px solid #000;border-radius:0;box-shadow:10px 10px 0 #000}
+body.theme-brutalist .modal-card h2{color:#000;font-weight:900}
+body.theme-brutalist .modal-card h3{color:#000}
+body.theme-brutalist .modal-card label{color:#000}
+body.theme-brutalist input,body.theme-brutalist select,body.theme-brutalist .field{background:#fff;border:4px solid #000;border-radius:0;color:#000;font-weight:700}
+body.theme-brutalist #rootPicker{background:#fff;border:4px solid #000;border-radius:0}
+body.theme-brutalist #rpCrumb a{color:#000;text-decoration:underline}
+body.theme-brutalist #toast{background:#000;color:#ffe94a;border:4px solid #000;box-shadow:6px 6px 0 #ff004d}
+body.theme-brutalist #progressBox{background:#fff;border:4px solid #000;border-radius:0;box-shadow:6px 6px 0 #000}
+body.theme-brutalist .set-sec{border-top:4px solid #000}
+body.theme-brutalist .theme-btn.on{outline:4px solid #ff004d}
+/* ---- 玻璃拟态 Glassmorphism ---- */
+body.theme-glass{background:linear-gradient(120deg,#ff9a9e,#fad0c4,#a18cd1,#fbc2eb,#f6d365);background-size:300% 300%;background-attachment:fixed;color:#1c1c2e;font-family:"Helvetica Neue",Arial,"PingFang SC",sans-serif;animation:glassbg 18s ease infinite}
+@keyframes glassbg{0%,100%{background-position:0% 50%}50%{background-position:100% 50%}}
+body.theme-glass header{background:rgba(255,255,255,.42);color:#1c1c2e;border-bottom:1px solid rgba(255,255,255,.6);backdrop-filter:blur(12px) saturate(160%);-webkit-backdrop-filter:blur(12px) saturate(160%);box-shadow:0 8px 32px rgba(0,0,0,.08)}
+body.theme-glass header h1{color:#1c1c2e;font-weight:700}
+body.theme-glass #userState{color:#3a3a55}
+body.theme-glass button{background:rgba(255,255,255,.42);border:1px solid rgba(255,255,255,.7);color:#1c1c2e;border-radius:14px;padding:6px 16px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 6px 20px rgba(31,38,135,.14)}
+body.theme-glass button:hover{background:rgba(255,255,255,.62)}
+body.theme-glass button.primary{background:rgba(122,92,255,.85);color:#fff;border-color:rgba(255,255,255,.5)}
+body.theme-glass button.danger{color:#c0392b}
+body.theme-glass nav{background:rgba(255,255,255,.28);border-bottom:1px solid rgba(255,255,255,.45);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+body.theme-glass nav a,body.theme-glass nav span{color:#1c1c2e}
+body.theme-glass #toolbar{background:transparent}
+body.theme-glass table{background:rgba(255,255,255,.28);border:1px solid rgba(255,255,255,.55);border-radius:24px;overflow:hidden;backdrop-filter:blur(14px) saturate(170%);-webkit-backdrop-filter:blur(14px) saturate(170%);box-shadow:0 8px 32px rgba(31,38,135,.18)}
+body.theme-glass thead th{background:rgba(255,255,255,.35);color:#33334d;border-bottom:1px solid rgba(255,255,255,.5)}
+body.theme-glass tbody td{border-bottom:1px solid rgba(255,255,255,.35);color:#1c1c2e}
+body.theme-glass tbody tr:hover{background:rgba(255,255,255,.35)}
+body.theme-glass .dir{color:#1c1c2e}
+body.theme-glass a.act{color:#5a3fd6}
+body.theme-glass .modal-card{background:rgba(255,255,255,.42);border:1px solid rgba(255,255,255,.65);border-radius:24px;backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%);box-shadow:0 18px 60px rgba(31,38,135,.25)}
+body.theme-glass .modal-card h2,body.theme-glass .modal-card h3,body.theme-glass .modal-card label{color:#1c1c2e}
+body.theme-glass input,body.theme-glass select,body.theme-glass .field{background:rgba(255,255,255,.5);border:1px solid rgba(255,255,255,.7);border-radius:12px;color:#1c1c2e}
+body.theme-glass #rootPicker{background:rgba(255,255,255,.3);border:1px solid rgba(255,255,255,.55);border-radius:20px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+body.theme-glass #rpCrumb a{color:#5a3fd6}
+body.theme-glass #toast{background:rgba(28,28,46,.88);color:#fff}
+body.theme-glass #progressBox{background:rgba(255,255,255,.42);border:1px solid rgba(255,255,255,.6);border-radius:16px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:0 8px 24px rgba(31,38,135,.18)}
+body.theme-glass .set-sec{border-top:1px solid rgba(30,30,60,.12)}
+body.theme-glass .theme-btn.on{outline:2px solid #7a5cff}
+/* ---- 拟物化 Skeuomorphism ---- */
+body.theme-skeuo{background:#3b3027 radial-gradient(rgba(0,0,0,.18) 1px,transparent 1px) 0 0/8px 8px;color:#f4e3c8;font-family:Georgia,"Times New Roman",serif}
+body.theme-skeuo header{background:radial-gradient(circle at 30% 20%,#9b7b55,#6b4f33 70%,#4a3521);color:#ffe9c9;border-bottom:1px solid #2a2014;box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 4px 10px rgba(0,0,0,.5)}
+body.theme-skeuo header h1{color:#ffe9c9;text-shadow:0 2px 0 #624c30,0 4px 8px rgba(0,0,0,.4)}
+body.theme-skeuo #userState{color:#d9c3a0}
+body.theme-skeuo button{background:linear-gradient(180deg,#ff8a5c,#e5533d 55%,#c83a2a);border:1px solid #9c2b1e;color:#fff;border-radius:10px;padding:6px 16px;font-weight:700;font-family:sans-serif;box-shadow:0 4px 0 #9c2b1e,0 6px 12px rgba(0,0,0,.4),inset 0 2px 0 rgba(255,255,255,.4);text-shadow:0 1px 0 rgba(0,0,0,.3)}
+body.theme-skeuo button:hover{filter:brightness(1.08)}
+body.theme-skeuo button:active{transform:translateY(3px);box-shadow:0 1px 0 #9c2b1e,inset 0 2px 0 rgba(255,255,255,.4)}
+body.theme-skeuo button.primary{background:linear-gradient(180deg,#7fd4a8,#2f9b6a 55%,#248053);border-color:#1d6343;box-shadow:0 4px 0 #1d6343,0 6px 12px rgba(0,0,0,.4),inset 0 2px 0 rgba(255,255,255,.4)}
+body.theme-skeuo button.danger{background:linear-gradient(180deg,#ff9b8a,#d94a3a 55%,#b33426);border-color:#8f2a1d;box-shadow:0 4px 0 #8f2a1d,0 6px 12px rgba(0,0,0,.4),inset 0 2px 0 rgba(255,255,255,.4)}
+body.theme-skeuo nav{background:repeating-linear-gradient(90deg,#b07a43 0 12px,#9c6b3a 12px 24px,#ad7440 24px 34px,#8f6032 34px 46px);border-bottom:1px solid #5a3c1e;color:#fff3e0}
+body.theme-skeuo nav a,body.theme-skeuo nav span{color:#fff3e0;text-shadow:0 1px 0 rgba(0,0,0,.4)}
+body.theme-skeuo #toolbar{background:#3b3027}
+body.theme-skeuo table{background:radial-gradient(circle at 30% 20%,#9b7b55,#6b4f33 70%,#4a3521);border:1px solid #33240f;border-radius:14px;overflow:hidden;box-shadow:0 10px 24px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.4)}
+body.theme-skeuo thead th{background:rgba(0,0,0,.35);color:#ffe9c9;border-bottom:1px solid #33240f;text-shadow:0 1px 0 rgba(0,0,0,.5)}
+body.theme-skeuo tbody td{border-bottom:1px solid rgba(0,0,0,.28);color:#f4e3c8}
+body.theme-skeuo tbody tr:hover{background:rgba(255,255,255,.07)}
+body.theme-skeuo .dir{color:#ffe9c9}
+body.theme-skeuo a.act{color:#ffd9a0;text-shadow:0 1px 0 rgba(0,0,0,.4)}
+body.theme-skeuo .modal-card{background:radial-gradient(circle at 30% 20%,#9b7b55,#6b4f33 70%,#4a3521);border:1px solid #33240f;border-radius:16px;color:#f4e3c8;box-shadow:0 20px 50px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.4)}
+body.theme-skeuo .modal-card h2{color:#ffe9c9;text-shadow:0 2px 0 #624c30}
+body.theme-skeuo .modal-card h3,body.theme-skeuo .modal-card label{color:#e8d3ae}
+body.theme-skeuo input,body.theme-skeuo select,body.theme-skeuo .field{background:linear-gradient(180deg,#2a3542,#141b24);border:1px solid #0a0f16;color:#6ef3e2;border-radius:8px;box-shadow:inset 0 2px 8px rgba(0,0,0,.7);text-shadow:0 0 8px rgba(110,243,226,.4)}
+body.theme-skeuo #rootPicker{background:rgba(0,0,0,.25);border:1px solid #33240f;border-radius:10px}
+body.theme-skeuo #rpCrumb a{color:#ffd9a0}
+body.theme-skeuo #toast{background:#2a2014;color:#ffe9c9;border:1px solid #6b5436}
+body.theme-skeuo #progressBox{background:linear-gradient(180deg,#e6e9ee,#aab3bf);border:1px solid #7c8794;border-radius:10px;color:#23303f}
+body.theme-skeuo .set-sec{border-top:1px solid rgba(255,255,255,.12)}
+body.theme-skeuo .theme-btn.on{outline:2px solid #ffd9a0}
+/* ---- 蒸汽波 Synthwave ---- */
+body.theme-synth{background:linear-gradient(180deg,#2a0a4a 0%,#6a1e6e 40%,#ff5b9e 65%,#ff9e56 80%,#241529 100%) fixed;color:#fff;font-family:"Courier New",monospace}
+body.theme-synth::after{content:"";position:fixed;inset:0;z-index:60;pointer-events:none;background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,0,0,.22) 2px 4px)}
+body.theme-synth header{background:rgba(18,0,43,.55);color:#fff;border-bottom:2px solid #29f0ff;box-shadow:0 0 18px rgba(41,240,255,.5)}
+body.theme-synth header h1{color:#fff;text-shadow:0 0 12px #ff2ec4,0 0 24px rgba(255,46,196,.6);letter-spacing:2px}
+body.theme-synth #userState{color:#8ef6ff;text-shadow:0 0 8px rgba(41,240,255,.6)}
+body.theme-synth button{background:rgba(10,0,40,.6);border:2px solid #29f0ff;color:#8ef6ff;border-radius:0;padding:6px 14px;letter-spacing:1px;box-shadow:0 0 12px rgba(41,240,255,.45);text-shadow:0 0 8px rgba(41,240,255,.55)}
+body.theme-synth button:hover{background:#29f0ff;color:#12002b;text-shadow:none}
+body.theme-synth button.primary{border-color:#ff2ec4;color:#ff9be6;box-shadow:0 0 14px rgba(255,46,196,.55);text-shadow:0 0 8px rgba(255,46,196,.6)}
+body.theme-synth button.primary:hover{background:#ff2ec4;color:#12002b;text-shadow:none}
+body.theme-synth button.danger{border-color:#ff5b9e;color:#ffb3d4}
+body.theme-synth nav{background:rgba(10,0,40,.45);border-bottom:1px solid rgba(41,240,255,.35);color:#cfd8ff}
+body.theme-synth nav a,body.theme-synth nav span{color:#29f0ff;text-shadow:0 0 8px rgba(41,240,255,.5)}
+body.theme-synth #toolbar{background:rgba(10,0,40,.3)}
+body.theme-synth table{background:rgba(10,0,40,.5);border:2px solid #29f0ff;border-radius:0;box-shadow:0 0 18px rgba(41,240,255,.35);backdrop-filter:blur(4px)}
+body.theme-synth thead th{background:rgba(255,46,196,.18);color:#ffe94a;border-bottom:1px solid rgba(255,46,196,.5);letter-spacing:2px;text-shadow:0 0 8px rgba(255,233,74,.5)}
+body.theme-synth tbody td{border-bottom:1px solid rgba(41,240,255,.18);color:#dfe0ff}
+body.theme-synth tbody tr:hover{background:rgba(41,240,255,.1)}
+body.theme-synth .dir{color:#fff;text-shadow:0 0 8px rgba(41,240,255,.6)}
+body.theme-synth a.act{color:#29f0ff;text-shadow:0 0 8px rgba(41,240,255,.5)}
+body.theme-synth .modal-card{background:rgba(10,0,40,.92);border:2px solid #29f0ff;border-radius:0;color:#dfe0ff;box-shadow:0 0 30px rgba(41,240,255,.4)}
+body.theme-synth .modal-card h2{color:#fff;text-shadow:0 0 12px #ff2ec4;letter-spacing:2px}
+body.theme-synth .modal-card h3{color:#ffe94a;text-shadow:0 0 8px rgba(255,233,74,.5)}
+body.theme-synth .modal-card label{color:#a99cff}
+body.theme-synth input,body.theme-synth select,body.theme-synth .field{background:rgba(0,0,0,.45);border:2px solid #29f0ff;border-radius:0;color:#8ef6ff;box-shadow:0 0 10px rgba(41,240,255,.35)}
+body.theme-synth #rootPicker{background:rgba(10,0,40,.7);border:1px solid rgba(41,240,255,.5);border-radius:0}
+body.theme-synth #rpCrumb a{color:#29f0ff}
+body.theme-synth #toast{background:#12002b;color:#8ef6ff;border:2px solid #ff2ec4;box-shadow:0 0 18px rgba(255,46,196,.5)}
+body.theme-synth #progressBox{background:rgba(10,0,40,.85);border:2px solid #29f0ff;border-radius:0;color:#dfe0ff;box-shadow:0 0 18px rgba(41,240,255,.35)}
+body.theme-synth .set-sec{border-top:1px solid rgba(41,240,255,.3)}
+body.theme-synth .theme-btn.on{outline:2px solid #ffe94a;box-shadow:0 0 14px rgba(255,233,74,.6)}
+/* ---- 赛博朋克 Cyberpunk ---- */
+body.theme-cyber{background:#05060f;color:#cfe3ff;font-family:"Courier New","Lucida Console",monospace}
+body.theme-cyber::after{content:"";position:fixed;inset:0;z-index:60;pointer-events:none;background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,0,0,.25) 2px 4px)}
+body.theme-cyber header{background:rgba(0,10,25,.9);color:#fff;border-bottom:1px solid rgba(0,255,255,.4);box-shadow:0 0 24px rgba(0,255,255,.12)}
+body.theme-cyber header h1{color:#fff;text-shadow:0 0 18px #0ff;letter-spacing:3px}
+body.theme-cyber #userState{color:#0ff;text-shadow:0 0 8px rgba(0,255,255,.6)}
+body.theme-cyber button{background:transparent;border:1px solid #0ff;color:#0ff;border-radius:0;padding:5px 14px;letter-spacing:2px;box-shadow:0 0 12px rgba(0,255,255,.3);text-shadow:0 0 8px rgba(0,255,255,.5)}
+body.theme-cyber button:hover{background:#0ff;color:#000;text-shadow:none}
+body.theme-cyber button.primary{border-color:#ff2ec4;color:#ff2ec4;box-shadow:0 0 12px rgba(255,46,196,.4)}
+body.theme-cyber button.primary:hover{background:#ff2ec4;color:#000}
+body.theme-cyber button.danger{border-color:#ff2ec4;color:#ff2ec4}
+body.theme-cyber nav{background:rgba(0,8,20,.85);border-bottom:1px solid rgba(0,255,255,.25);color:#9fe8ff}
+body.theme-cyber nav a,body.theme-cyber nav span{color:#0ff;text-shadow:0 0 8px rgba(0,255,255,.5)}
+body.theme-cyber #toolbar{background:transparent}
+body.theme-cyber table{background:linear-gradient(180deg,rgba(0,20,40,.6),rgba(0,10,30,.4));border:1px solid rgba(0,255,255,.35);border-radius:0;box-shadow:0 0 30px rgba(0,255,255,.15)}
+body.theme-cyber thead th{background:rgba(0,255,255,.06);color:#0ff;border-bottom:1px solid rgba(0,255,255,.35);letter-spacing:2px;text-transform:uppercase}
+body.theme-cyber tbody td{border-bottom:1px solid rgba(0,255,255,.14);color:#cfe3ff}
+body.theme-cyber tbody tr:hover{background:rgba(0,255,255,.07)}
+body.theme-cyber .dir{color:#fff;text-shadow:0 0 10px #0ff}
+body.theme-cyber a.act{color:#0ff;text-shadow:0 0 8px rgba(0,255,255,.45)}
+body.theme-cyber .modal-card{background:linear-gradient(180deg,rgba(0,20,40,.95),rgba(0,8,20,.95));border:1px solid rgba(0,255,255,.45);border-radius:0;color:#cfe3ff;box-shadow:0 0 40px rgba(0,255,255,.2)}
+body.theme-cyber .modal-card h2{color:#fff;text-shadow:0 0 14px #0ff;letter-spacing:2px}
+body.theme-cyber .modal-card h3{color:#ff2ec4;text-shadow:0 0 8px rgba(255,46,196,.5);letter-spacing:1px}
+body.theme-cyber .modal-card label{color:#7fd4e6}
+body.theme-cyber input,body.theme-cyber select,body.theme-cyber .field{background:rgba(0,20,40,.7);border:1px solid rgba(0,255,255,.45);border-radius:0;color:#9fe8ff;box-shadow:inset 0 0 16px rgba(0,255,255,.08)}
+body.theme-cyber #rootPicker{background:rgba(0,15,30,.7);border:1px solid rgba(0,255,255,.3);border-radius:0}
+body.theme-cyber #rpCrumb a{color:#0ff}
+body.theme-cyber #toast{background:#001018;color:#0ff;border:1px solid #0ff;box-shadow:0 0 20px rgba(0,255,255,.5)}
+body.theme-cyber #progressBox{background:rgba(0,15,30,.9);border:1px solid rgba(0,255,255,.4);border-radius:0;color:#9fe8ff;box-shadow:0 0 20px rgba(0,255,255,.2)}
+body.theme-cyber .set-sec{border-top:1px solid rgba(0,255,255,.2)}
+body.theme-cyber .theme-btn.on{outline:1px solid #ff2ec4;box-shadow:0 0 14px rgba(255,46,196,.6)}
+/* 深色主题的滚动条 */
+body.theme-synth ::-webkit-scrollbar,body.theme-cyber ::-webkit-scrollbar,body.theme-skeuo ::-webkit-scrollbar{width:10px;height:10px}
+body.theme-synth ::-webkit-scrollbar-track,body.theme-cyber ::-webkit-scrollbar-track{background:#0a0018}
+body.theme-synth ::-webkit-scrollbar-thumb,body.theme-cyber ::-webkit-scrollbar-thumb{background:#29f0ff;box-shadow:0 0 8px #29f0ff}
+body.theme-skeuo ::-webkit-scrollbar-track{background:#241a11}
+body.theme-skeuo ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#b07a43,#6b4f33)}
 </style>
 </head>
 <body>
@@ -1744,8 +2171,7 @@ a.act.disabled{color:#9da6ae;cursor:not-allowed}
   <div id="userbox">
     <span id="userState"></span>
     <button id="btnLogin" class="primary">登录</button>
-    <button id="btnPasswd" hidden>修改密码</button>
-    <button id="btnLogout" hidden>退出登录</button>
+    <button id="btnSettings" title="设置">⚙ 设置</button>
   </div>
 </header>
 <nav id="crumb"></nav>
@@ -1756,13 +2182,10 @@ a.act.disabled{color:#9da6ae;cursor:not-allowed}
     <button id="btnUpload" class="primary">上传文件</button>
     <input type="file" id="fileInput" multiple hidden>
   </span>
-  <span id="rootOps" hidden>
-    <button id="btnSetRoot">切换根目录</button>
-  </span>
 </div>
 <main>
   <table id="table">
-    <thead><tr><th>名称</th><th class="num">大小</th><th class="time">修改时间</th><th>操作</th></tr></thead>
+    <thead><tr><th class="thumb">预览</th><th>名称</th><th class="num">大小</th><th class="time">修改时间</th><th>操作</th></tr></thead>
     <tbody id="tbody"></tbody>
   </table>
   <div id="empty">（空目录）</div>
@@ -1796,16 +2219,24 @@ a.act.disabled{color:#9da6ae;cursor:not-allowed}
   </div>
 </div>
 <div id="rootModal" hidden>
-  <div class="modal-card" style="width:400px">
+  <div class="modal-card" style="width:480px;max-width:92vw">
     <h2>切换根目录</h2>
     <label>历史记录（选择后自动填入）</label>
-    <select id="rootSelect" style="width:100%;padding:7px 10px;border:1px solid #d0d7de;border-radius:6px;font-size:14px"></select>
+    <select id="rootSelect" class="field"></select>
     <label>新的根目录（绝对路径，立即对所有人生效）</label>
     <div style="display:flex;gap:8px">
-      <input id="rootInput" placeholder="如 D:\\Media" style="flex:1;min-width:0;padding:7px 10px;border:1px solid #d0d7de;border-radius:6px;font-size:14px">
-      <button id="rootPick" title="在运行服务的电脑上弹出选择框">浏览…</button>
+      <input id="rootInput" class="field" placeholder="如 D:\Media" style="flex:1;min-width:0">
+      <button id="rootPick" title="在页面里浏览服务器的磁盘和文件夹">浏览…</button>
     </div>
-    <div style="color:#9da6ae;font-size:12px;margin-top:6px">点「浏览…」会在运行服务的电脑上弹出文件夹选择框</div>
+    <div id="rootPicker" hidden>
+      <div id="rpDrives"></div>
+      <div id="rpCrumb"></div>
+      <div id="rpDirs"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="rpUp">上一级</button>
+        <button id="rpSelect" class="primary">选择当前文件夹</button>
+      </div>
+    </div>
     <div class="err" id="rootErr"></div>
     <div class="row">
       <button id="rootCancel">取消</button>
@@ -1813,9 +2244,57 @@ a.act.disabled{color:#9da6ae;cursor:not-allowed}
     </div>
   </div>
 </div>
+<div id="settingsModal" hidden>
+  <div class="modal-card" style="width:440px;max-width:92vw;max-height:86vh;overflow:auto">
+    <h2>设置</h2>
+
+    <div class="set-sec">
+      <h3>账号</h3>
+      <div class="set-row"><span>用户名</span><span id="setUsername">—</span></div>
+      <div class="set-row">
+        <button id="setPasswd">修改密码</button>
+        <button id="setLogout" class="danger">退出登录</button>
+      </div>
+    </div>
+
+    <div class="set-sec">
+      <h3>共享根目录</h3>
+      <div class="set-row" style="word-break:break-all"><span>当前</span><span id="setRoot">—</span></div>
+      <div class="set-row"><button id="setRootBtn">切换根目录…</button></div>
+    </div>
+
+    <div class="set-sec">
+      <h3>主题</h3>
+      <div class="set-row" id="themeRow">
+        <div class="theme-grid">
+          <button class="theme-btn" data-theme="default">基础（默认）</button>
+          <button class="theme-btn" data-theme="minimal">极简主义</button>
+          <button class="theme-btn" data-theme="neu">软性拟态</button>
+          <button class="theme-btn" data-theme="skeuo">拟物化</button>
+          <button class="theme-btn" data-theme="brutalist">粗野主义</button>
+          <button class="theme-btn" data-theme="glass">玻璃拟态</button>
+          <button class="theme-btn" data-theme="synth">蒸汽波</button>
+          <button class="theme-btn" data-theme="cyber">赛博朋克</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="set-sec">
+      <h3>安全 · 密码存储</h3>
+      <div class="set-row"><span>存储方式</span><span id="setPwMode">—</span></div>
+      <div class="set-row">
+        <button id="setEncrypt" class="danger">加密存储（无法找回）</button>
+        <button id="setPlain">改回明文</button>
+      </div>
+      <div id="setSecHint" style="color:#c0392b;font-size:12px;margin-top:6px"></div>
+    </div>
+
+    <div class="row"><button id="settingsClose" class="primary">关闭</button></div>
+  </div>
+</div>
 <script>
 'use strict';
-var state={path:'',entries:[],loggedIn:false,rootName:'本地文件',anonymousMedia:true,passwordIsDefault:false,root:'',rootHistory:[]};
+var state={path:'',entries:[],loggedIn:false,rootName:'本地文件',anonymousMedia:true,theme:'default',root:'',rootHistory:[],passwordEncrypted:false};
 var $=function(id){return document.getElementById(id);};
 
 function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -1865,21 +2344,45 @@ function refreshState(){
       state.loggedIn=d.loggedIn;
       state.rootName=d.rootName;
       state.anonymousMedia=d.anonymousMedia;
-      state.passwordIsDefault=!!d.passwordIsDefault;
+      state.theme=d.theme||'default';
+      state.passwordEncrypted=!!d.passwordEncrypted;
       state.root=d.root||'';
       state.rootHistory=d.rootHistory||[];
       $('title').textContent='本地文件 · '+d.rootName;
       document.title='本地文件 · '+d.rootName;
       var uTxt=d.loggedIn?('已登录：'+d.username):'未登录（仅可浏览）';
-      if(d.loggedIn&&d.passwordIsDefault)uTxt+=' <span style="color:#f0b429">（当前为默认密码，建议修改）</span>';
       $('userState').innerHTML=uTxt;
       $('btnLogin').hidden=d.loggedIn;
-      $('btnPasswd').hidden=!d.loggedIn;
-      $('btnLogout').hidden=!d.loggedIn;
       $('writeOps').hidden=!d.loggedIn;
-      $('rootOps').hidden=!d.loggedIn;
+      // 设置面板里的字段
+      $('setUsername').textContent=d.username;
+      $('setRoot').textContent=state.root||'—';
+      $('setPwMode').textContent=d.loggedIn ? (state.passwordEncrypted?'加密（哈希，无法找回明文）':'明文存储') : '—';
+      $('setPasswd').hidden=!d.loggedIn;
+      $('setLogout').hidden=!d.loggedIn;
+      $('setEncrypt').hidden=!d.loggedIn || state.passwordEncrypted;
+      $('setPlain').hidden=!d.loggedIn || !state.passwordEncrypted;
+      $('setRootBtn').hidden=!d.loggedIn;
+      if(!d.loggedIn) $('setSecHint').textContent='登录后才能修改密码、切换根目录与安全设置';
+      else if(state.passwordEncrypted) $('setSecHint').textContent='当前为加密存储：明文已删除、无法找回；可用当前密码改回明文。';
+      else $('setSecHint').textContent='';
+      applyTheme(state.theme);
     }
   });
+}
+
+/* ---------- 主题 ---------- */
+
+var THEME_CLASS={
+  default:'', minimal:'theme-minimal', neu:'theme-neu', skeuo:'theme-skeuo',
+  brutalist:'theme-brutalist', glass:'theme-glass', synth:'theme-synth', cyber:'theme-cyber'
+};
+function applyTheme(t){
+  if(!THEME_CLASS.hasOwnProperty(t)) t='default';
+  state.theme=t;
+  document.body.className=THEME_CLASS[t];
+  var btns=document.querySelectorAll('.theme-btn');
+  for(var i=0;i<btns.length;i++) btns[i].classList.toggle('on', btns[i].getAttribute('data-theme')===t);
 }
 
 $('btnLogin').onclick=function(){$('loginModal').hidden=false;$('loginErr').textContent='';$('loginUser').focus();};
@@ -1902,27 +2405,64 @@ function doLogin(){
   });
 }
 
-$('btnLogout').onclick=function(){
+/* ---------- 设置面板 ---------- */
+
+$('btnSettings').onclick=function(){
+  $('settingsModal').hidden=false;
+  $('setSecHint').textContent='';
+  refreshState();
+};
+$('settingsClose').onclick=function(){$('settingsModal').hidden=true;};
+$('setPasswd').onclick=function(){
+  $('passModal').hidden=false;$('passErr').textContent='';
+  $('passOld').value='';$('passNew').value='';$('passNew2').value='';
+  $('passOld').focus();
+};
+$('setLogout').onclick=function(){
   api('api/logout',{method:'POST'}).then(function(){
     refreshState().then(function(){render();toast('已退出登录');});
+  });
+};
+$('setRootBtn').onclick=function(){ openRootModal(); };
+$('themeRow').onclick=function(e){
+  var b=e.target.closest('.theme-btn');
+  if(!b)return;
+  var t=b.getAttribute('data-theme');
+  applyTheme(t);
+  api('api/settings',{method:'POST',body:{theme:t}}).then(function(d){
+    if(!d.ok && d.error==='需要登录') toast('主题已在本页生效；登录后可保存到服务端');
+    else if(!d.ok) toast(d.error||'保存主题失败');
+  });
+};
+$('setEncrypt').onclick=function(){
+  if(!state.loggedIn){toast('请先登录');return;}
+  if(!window.confirm('把密码改为「加密（哈希）存储」后，明文密码会被删除，将无法再找回。\\n确定继续吗？')) return;
+  api('api/password/mode',{method:'POST',body:{encrypt:true}}).then(function(d){
+    if(d.ok){ state.passwordEncrypted=true; refreshState(); toast('已切换为加密存储（明文已删除，无法找回）'); }
+    else toast(d.error||'操作失败');
+  });
+};
+$('setPlain').onclick=function(){
+  if(!state.loggedIn){toast('请先登录');return;}
+  var pw=window.prompt('请输入当前密码（用于改回明文存储）：','');
+  if(!pw)return;
+  api('api/password/mode',{method:'POST',body:{encrypt:false,password:pw}}).then(function(d){
+    if(d.ok){ state.passwordEncrypted=false; refreshState(); toast('已改回明文存储'); }
+    else toast(d.error||'操作失败');
   });
 };
 
 /* ---------- 修改密码 ---------- */
 
-$('btnPasswd').onclick=function(){
-  $('passModal').hidden=false;$('passErr').textContent='';
-  $('passOld').value='';$('passNew').value='';$('passNew2').value='';
-  $('passOld').focus();
-};
 $('passCancel').onclick=function(){$('passModal').hidden=true;};
 $('passSubmit').onclick=doChangePass;
 $('passNew2').onkeydown=function(e){if(e.key==='Enter')doChangePass();};
 
 /* ---------- 切换根目录 ---------- */
 
-$('btnSetRoot').onclick=function(){
+function openRootModal(){
   $('rootModal').hidden=false;$('rootErr').textContent='';
+  $('rootPicker').hidden=true;
   var sel=$('rootSelect');
   var opts='<option value="">— 选择历史记录 —</option>';
   for(var i=0;i<state.rootHistory.length;i++){
@@ -1939,20 +2479,94 @@ $('rootSelect').onchange=function(){
 };
 $('rootSubmit').onclick=doSetRoot;
 $('rootInput').onkeydown=function(e){if(e.key==='Enter')doSetRoot();};
+
+
+/* 浏览器里的目录选择器（不弹服务器对话框） */
+var rpPath='', rpParent=null;
 $('rootPick').onclick=function(){
-  var btn=this, old='浏览…';
-  btn.disabled=true; btn.textContent='等待选择…';
+  var box=$('rootPicker');
+  if(!box.hidden){ box.hidden=true; return; }
+  box.hidden=false;
   $('rootErr').textContent='';
-  api('api/pickfolder',{method:'POST'}).then(function(d){
-    btn.disabled=false; btn.textContent=old;
-    if(d.ok&&d.path){
-      $('rootInput').value=d.path;
-      $('rootErr').textContent='';
-    }else{
-      $('rootErr').textContent=d.error||'没有选择目录';
-    }
-  });
+  rpPath='';
+  rpParent=null;
+  loadDrives();
+  var start=$('rootInput').value.trim();
+  if(start) browseDir(start); else paintPicker();
 };
+function loadDrives(){
+  api('api/drives').then(function(d){
+    if(!d.ok){ $('rootErr').textContent=d.error||'无法读取磁盘列表'; return; }
+    var h='';
+    for(var i=0;i<(d.drives||[]).length;i++){
+      h+='<button class="rp-drive" data-rp="'+esc(d.drives[i])+'">'+esc(d.drives[i])+'</button>';
+    }
+    $('rpDrives').innerHTML=h;
+  });
+}
+$('rpDrives').onclick=function(e){
+  var b=e.target.closest('.rp-drive');
+  if(b) browseDir(b.getAttribute('data-rp'));
+};
+$('rpDirs').onclick=function(e){
+  var b=e.target.closest('.rp-dir');
+  if(b) browseDir(b.getAttribute('data-rp'));
+};
+$('rpCrumb').onclick=function(e){
+  var a=e.target.closest('a[data-rp]');
+  if(!a)return;
+  e.preventDefault();
+  browseDir(a.getAttribute('data-rp'));
+};
+$('rpUp').onclick=function(){ if(rpParent) browseDir(rpParent); };
+$('rpSelect').onclick=function(){
+  if(!rpPath){ $('rootErr').textContent='请先选择磁盘或文件夹'; return; }
+  $('rootInput').value=rpPath;
+  $('rootPicker').hidden=true;
+  $('rootErr').textContent='';
+};
+function browseDir(p){
+  api('api/browse?path='+q(p)).then(function(d){
+    if(!d.ok){ $('rootErr').textContent=d.error||'无法读取该目录'; return; }
+    rpPath=d.path||'';
+    rpParent=d.parent||null;
+    $('rootErr').textContent='';
+    paintPicker();
+    var dirs=d.dirs||[];
+    var h='';
+    for(var i=0;i<dirs.length;i++){
+      h+='<button class="rp-dir" data-rp="'+esc(dirs[i].path)+'">📁 '+esc(dirs[i].name)+'</button>';
+    }
+    $('rpDirs').innerHTML=h||'<span style="color:#9da6ae;font-size:12px">（没有子文件夹）</span>';
+  });
+}
+function paintPicker(){
+  var p=rpPath||'';
+  var BS=String.fromCharCode(92);   /* 反斜杠，避免在模板字符串里转义 */
+  var h='';
+  if(/^[A-Za-z]:/.test(p)){
+    var norm=p.split(BS).join('/');
+    var drive=norm.slice(0,2);
+    var parts=norm.slice(2).split('/').filter(Boolean);
+    var acc=drive+BS;
+    h='<a href="#" data-rp="'+esc(acc)+'">'+esc(parts.length?drive:acc)+'</a>';
+    for(var i=0;i<parts.length;i++){
+      acc+=parts[i]+(i<parts.length-1?BS:'');
+      h+='<span class="sep">'+esc(BS)+'</span><a href="#" data-rp="'+esc(acc)+'">'+esc(parts[i])+'</a>';
+    }
+  } else if(p){
+    var ps=p.split('/').filter(Boolean);
+    var acc2='';
+    h='<a href="#" data-rp="/">/</a>';
+    for(var j=0;j<ps.length;j++){
+      acc2+='/'+ps[j];
+      h+=(j?'<span class="sep">/</span>':'')+'<a href="#" data-rp="'+esc(acc2)+'">'+esc(ps[j])+'</a>';
+    }
+  } else {
+    h='<span style="color:#9da6ae">请选择磁盘，或在上面输入框里填一个绝对路径后点「浏览…」</span>';
+  }
+  $('rpCrumb').innerHTML=h;
+}
 
 function doSetRoot(){
   var p=$('rootInput').value.trim();
@@ -2043,6 +2657,7 @@ function render(){
       acts+='<a class="act" data-act="del" data-p="'+esc(fp)+'" data-d="'+(e.isDir?1:0)+'" href="javascript:void(0)">删除</a>';
     }
     rows.push('<tr>'+
+      '<td class="thumb">'+thumbHtml(e,fp)+'</td>'+
       '<td class="'+(e.isDir?'dir':'file')+'" '+(e.isDir?('data-nav="'+esc(fp)+'"'):'')+'>'+esc(e.name)+'</td>'+
       '<td class="num">'+(e.isDir?'—':fmtSize(e.size))+'</td>'+
       '<td class="time">'+fmtTime(e.mtime)+'</td>'+
@@ -2051,6 +2666,174 @@ function render(){
   }
   $('tbody').innerHTML=rows.join('');
   $('empty').style.display=state.entries.length?'none':'block';
+  setupThumbs();
+}
+
+/* ---------- 列表缩略图 ---------- */
+
+var ICO_FOLDER='<svg viewBox="0 0 96 54" xmlns="http://www.w3.org/2000/svg"><path d="M8 14a6 6 0 0 1 6-6h18a4 4 0 0 1 2.8 1.2L40 14h42a6 6 0 0 1 6 6v24a6 6 0 0 1-6 6H14a6 6 0 0 1-6-6z" fill="#f0c14b"/><path d="M8 22h84v22a6 6 0 0 1-6 6H14a6 6 0 0 1-6-6z" fill="#ffd97a"/></svg>';
+var ICO_FILE='<svg viewBox="0 0 96 54" xmlns="http://www.w3.org/2000/svg"><path d="M30 5h24l12 12v32a4 4 0 0 1-4 4H34a4 4 0 0 1-4-4V9a4 4 0 0 1 4-4z" fill="#fff" stroke="#c8d0d8" stroke-width="2"/><path d="M54 5v12h12" fill="#e9edf1" stroke="#c8d0d8" stroke-width="2"/><rect x="38" y="27" width="20" height="3" rx="1.5" fill="#c8d0d8"/><rect x="38" y="35" width="14" height="3" rx="1.5" fill="#c8d0d8"/></svg>';
+var ICO_AUDIO='<svg viewBox="0 0 96 54" xmlns="http://www.w3.org/2000/svg"><rect x="24" y="6" width="48" height="42" rx="7" fill="#2b6cb0" opacity=".14"/><path d="M53 13v20.5a6.5 6.5 0 1 1-3.6-5.8V19l10-2.4v5.2L53 23z" fill="#2b6cb0"/></svg>';
+var ICO_IMAGE='<svg viewBox="0 0 96 54" xmlns="http://www.w3.org/2000/svg"><rect x="16" y="9" width="64" height="36" rx="5" fill="#cfd6de"/><circle cx="35" cy="21" r="5" fill="#fff"/><path d="M18 42l18-16 12 10 9-7 21 17z" fill="#eef2f6"/></svg>';
+var ICO_VIDEO='<svg viewBox="0 0 96 54" xmlns="http://www.w3.org/2000/svg"><rect x="16" y="10" width="64" height="34" rx="5" fill="#cfd6de"/><circle cx="48" cy="27" r="10" fill="#fff" opacity=".92"/><path d="M45 22.5l8 4.5-8 4.5z" fill="#8a97a4"/></svg>';
+var IMG_THUMB_MAX=40*1024*1024;
+
+function thumbHtml(e,fp){
+  if(e.isDir) return '<div class="th-box">'+ICO_FOLDER+'</div>';
+  if(e.kind==='image'){
+    if(e.size>IMG_THUMB_MAX) return '<div class="th-box">'+ICO_IMAGE+'</div>';
+    return '<div class="th-box" data-kind="image" data-path="'+esc(fp)+'" data-v="'+e.mtime+'" data-s="'+e.size+'">'+
+      '<span class="ico">'+ICO_IMAGE+'</span><img alt="" decoding="async"></div>';
+  }
+  if(e.kind==='video'){
+    return '<div class="th-box" data-kind="video" data-path="'+esc(fp)+'" data-v="'+e.mtime+'" data-s="'+e.size+'">'+
+      '<span class="ico">'+ICO_VIDEO+'</span><div class="ph"></div></div>';
+  }
+  if(e.kind==='audio') return '<div class="th-box">'+ICO_AUDIO+'</div>';
+  return '<div class="th-box">'+ICO_FILE+'</div>';
+}
+
+var THUMB_MEM={}, vQueue=[], vRunning=0, thumbIO=null, idbPromise=null;
+
+function setupThumbs(){
+  var boxes=$('tbody').querySelectorAll('.th-box[data-kind]');
+  if(!boxes.length) return;
+  if(!('IntersectionObserver' in window)){
+    for(var k=0;k<boxes.length;k++) loadThumb(boxes[k]);
+    return;
+  }
+  if(!thumbIO){
+    thumbIO=new IntersectionObserver(function(es){
+      for(var i=0;i<es.length;i++){
+        if(es[i].isIntersecting){ thumbIO.unobserve(es[i].target); loadThumb(es[i].target); }
+      }
+    },{rootMargin:'400px 0px'});
+  }
+  for(var j=0;j<boxes.length;j++) thumbIO.observe(boxes[j]);
+}
+
+function loadThumb(box){
+  var kind=box.getAttribute('data-kind');
+  var fp=box.getAttribute('data-path');
+  if(!fp) return;
+  if(kind==='image'){
+    var img=box.querySelector('img');
+    if(!img||img.src) return;
+    img.onload=function(){ box.classList.add('loaded'); };
+    img.onerror=function(){ img.style.display='none'; };
+    img.src='raw?path='+q(fp)+'&v='+encodeURIComponent(box.getAttribute('data-v')||'0');
+    return;
+  }
+  if(kind!=='video') return;
+  var key=fp+'|'+box.getAttribute('data-v')+'|'+box.getAttribute('data-s');
+  if(THUMB_MEM[key]){ applyVideoThumb(box,THUMB_MEM[key]); return; }
+  idbGet(key).then(function(url){
+    if(url){ THUMB_MEM[key]=url; applyVideoThumb(box,url); return; }
+    vQueue.push(box); pumpVideoQueue();
+  });
+}
+
+function applyVideoThumb(box,url){
+  var ph=box.querySelector('.ph');
+  if(!ph) return;
+  ph.style.backgroundImage='url('+url+')';
+  box.classList.add('has');
+}
+
+function pumpVideoQueue(){
+  while(vRunning<3 && vQueue.length){
+    var box=vQueue.shift();
+    vRunning++;
+    captureVideo(box).then(function(){ vRunning--; pumpVideoQueue(); });
+  }
+}
+
+function captureVideo(box){
+  var fp=box.getAttribute('data-path');
+  var key=fp+'|'+box.getAttribute('data-v')+'|'+box.getAttribute('data-s');
+  return new Promise(function(resolve){
+    var v=document.createElement('video');
+    v.muted=true; v.playsInline=true; v.preload='auto';
+    var done=false, dur=0;
+    var timer=setTimeout(function(){ finish(null); },9000);
+    function finish(url){
+      if(done) return;
+      done=true; clearTimeout(timer);
+      try{ v.removeAttribute('src'); v.load(); }catch(e){}
+      if(url){
+        THUMB_MEM[key]=url; idbPut(key,url);
+        applyVideoThumb(box,url);
+        if(isFinite(dur)&&dur>0&&!box.querySelector('.dur')){
+          var b=document.createElement('span'); b.className='dur'; b.textContent=fmtDur(dur); box.appendChild(b);
+        }
+      }else{
+        box.classList.add('fail');
+      }
+      resolve();
+    }
+    function draw(){
+      try{
+        var vw=v.videoWidth, vh=v.videoHeight;
+        if(!vw||!vh){ finish(null); return; }
+        var c=document.createElement('canvas'); c.width=192; c.height=108;
+        var g=c.getContext('2d');
+        var s=Math.max(192/vw,108/vh);
+        var sw=192/s, sh=108/s;
+        g.drawImage(v,(vw-sw)/2,(vh-sh)/2,sw,sh,0,0,192,108);
+        finish(c.toDataURL('image/jpeg',0.72));
+      }catch(e){ finish(null); }
+    }
+    v.addEventListener('loadeddata',function(){
+      var t=0;
+      try{
+        dur=v.duration;
+        if(isFinite(dur)&&dur>1.5) t=Math.min(dur*0.12,dur-0.5);
+      }catch(e){}
+      if(t>0){ try{ v.currentTime=t; return; }catch(e){} }
+      draw();
+    });
+    v.addEventListener('seeked',draw);
+    v.addEventListener('error',function(){ finish(null); });
+    try{ v.src='raw?path='+q(fp); }catch(e){ finish(null); }
+  });
+}
+
+function fmtDur(s){
+  s=Math.round(s);
+  var m=Math.floor(s/60), r=s%60;
+  return m+':'+(r<10?'0':'')+r;
+}
+
+/* 视频缩略图缓存（IndexedDB，刷新后不用重新解码） */
+function idbOpen(){
+  if(idbPromise) return idbPromise;
+  idbPromise=new Promise(function(res){
+    try{
+      var r=indexedDB.open('fs-thumbs',1);
+      r.onupgradeneeded=function(){ try{ r.result.createObjectStore('t'); }catch(e){} };
+      r.onsuccess=function(){ res(r.result); };
+      r.onerror=function(){ res(null); };
+    }catch(e){ res(null); }
+  });
+  return idbPromise;
+}
+function idbGet(k){
+  return idbOpen().then(function(db){
+    if(!db) return null;
+    return new Promise(function(res){
+      try{
+        var q2=db.transaction('t','readonly').objectStore('t').get(k);
+        q2.onsuccess=function(){ res(q2.result||null); };
+        q2.onerror=function(){ res(null); };
+      }catch(e){ res(null); }
+    });
+  });
+}
+function idbPut(k,v){
+  return idbOpen().then(function(db){
+    if(!db) return;
+    try{ db.transaction('t','readwrite').objectStore('t').put(v,k); }catch(e){}
+  });
 }
 
 /* 面包屑点击 */
@@ -2278,6 +3061,8 @@ body{margin:0;background:#0b0d10;color:#e6edf3;font:14px/1.5 "Segoe UI","Microso
 <body>
 <div id="hint" hidden>
   <span id="hintText"></span>
+  <a id="hintRetry" href="javascript:void(0)" title="重新初始化 MSE 解码管道">重试 MSE</a>
+  <a id="hintNative" href="javascript:void(0)" title="用浏览器原生播放器播放">切原生</a>
   <a id="hintDiag" href="javascript:void(0)">诊断</a>
   <a id="hintClose" href="javascript:void(0)" title="关闭提示">×</a>
 </div>
@@ -2356,7 +3141,16 @@ var dragging = false;
 var toastTimer = null;
 var stallTimer = null;
 /* 诊断面板用的实时计数 */
-var diagStats = { segs: 0, bytes: 0, ms: 0, waits: 0 };
+var diagStats = { segs: 0, bytes: 0, ms: 0, waits: 0, appends: 0, bufDur: 0 };
+/* MSE 看门狗：某些浏览器 isTypeSupported 返回 true，实际解码不出帧（append 成功但 buffered 一直是空），
+   这时自动切回原生播放器 */
+var mseWatch = null, watchStart = 0, gotFrame = false;
+var mseHealCount = 0;
+/* 正在进行的网络/写入操作数：>0 时看门狗不判故障，避免慢网被误判成“解码器坏了” */
+var mseBusy = 0;
+var mseOpened = false;
+var mseEvent = '';
+function note(ev) { mseEvent = ev + ' @' + Math.round((Date.now() - watchStart) / 100) / 10 + 's'; }
 
 function enc(s) { return encodeURIComponent(s); }
 function sleep(ms2) { return new Promise(function (r) { setTimeout(r, ms2); }); }
@@ -2385,7 +3179,7 @@ function fail(title, msg) {
 
 function retry() {
   $('err').hidden = true;
-  if (info && info.mse) { nativeMode = false; mseStart(pendingSeek || 0); }
+  if (info && info.mse) { nativeMode = false; mseHealCount = 0; mseStart(pendingSeek || 0); }
   else nativeStart(pendingSeek || 0);
 }
 
@@ -2424,9 +3218,10 @@ function loadInfo() {
 
 function initTracks() {
   var vTrack = null, aTrack = null;
-  for (var i = 0; i < info.tracks.length; i++) {
-    if (info.tracks[i].kind === 'video' && !vTrack) vTrack = info.tracks[i];
-    if (info.tracks[i].kind === 'audio' && !aTrack) aTrack = info.tracks[i];
+  var list = info.tracks || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].kind === 'video' && !vTrack) vTrack = list[i];
+    if (list[i].kind === 'audio' && !aTrack) aTrack = list[i];
   }
   var canMse = !!MSE_CTOR && (!!vTrack || !!aTrack);
   if (!FORCE_NATIVE && info.mse && canMse) {
@@ -2437,6 +3232,7 @@ function initTracks() {
     $('tag').textContent = 'MSE';
     $('tag').className = 'mse';
     mseRetries = 0;
+    mseHealCount = 0;
     mseStart(0);
   } else {
     var why = info.reason || '';
@@ -2450,6 +3246,7 @@ function initTracks() {
 
 function teardown() {
   sesId++;
+  stopWatch();
   tracks.forEach(function (t) {
     if (!t.sb) return;
     try { t.sb.abort(); } catch (e) {}
@@ -2462,11 +3259,87 @@ function teardown() {
   try { if (v.src) URL.revokeObjectURL(v.src); } catch (e) {}
 }
 
+/* ---------- MSE 看门狗 ---------- */
+/* 安卓微信/部分 WebView 里 isTypeSupported('hvc1') 返回 true，
+   偶尔 appendBuffer 后 buffered 始终为空、解码 0 帧（第一帧永远不来），
+   过一会儿或重开一次管道又能播——所以这里**只重启 MSE**，不切原生。 */
+function startWatch(myId) {
+  stopWatch();
+  watchStart = Date.now();
+  gotFrame = false;
+  note('看门狗启动');
+  /* sourceopen 迟迟不来才可能是真卡住；注意不要在这里清 mseOpened，
+     它由 sourceopen 回调设置，清掉会误判（buildBuffers 就是在 sourceopen 里调的）。 */
+  setTimeout(function () {
+    if (nativeMode || myId !== sesId || mseOpened || gotFrame || mseBusy > 0) return;
+    if (mseHealCount < 2) {
+      note('sourceopen 超时');
+      healMse(myId, 'MediaSource 没能打开');
+    }
+  }, 4000);
+  mseWatch = setInterval(function () {
+    if (nativeMode || !ms || myId !== sesId) { stopWatch(); return; }
+    if (gotFrame) { stopWatch(); return; }
+    /* 有分片正在下载/写入时一律不算故障（慢网下首片可能要几十秒） */
+    if (mseBusy > 0) { return; }
+    var el = Date.now() - watchStart;
+    var hasBuf = false;
+    try { hasBuf = v.buffered.length > 0; } catch (e) {}
+    if (diagStats.appends >= 3 && !hasBuf) {
+      healMse(myId, '分片收下了但缓冲仍是空的');
+      return;
+    }
+    if (el > 25000 && !hasBuf) {
+      healMse(myId, '25 秒内没有任何缓冲数据');
+      return;
+    }
+    if (el > 30000) {
+      healMse(myId, '30 秒内没出画面');
+      return;
+    }
+  }, 800);
+}
+function stopWatch() {
+  if (mseWatch) { clearInterval(mseWatch); mseWatch = null; }
+}
+
+/* 只重启 MSE 管道（不动原生）。最多自愈 2 次，之后停在提示条上让用户决定。 */
+function healMse(myId, why) {
+  stopWatch();
+  if (nativeMode || myId !== sesId) return;
+  if (mseHealCount < 2) {
+    mseHealCount++;
+    var at = currentPos();
+    /* 立刻作废旧会话：旧管道里还没返回的 append 失败时就不会再触发“切原生” */
+    sesId++;
+    $('busy').hidden = false;
+    $('busy').textContent = '解码器没响应（' + why + '），正在重启 MSE…' + mseHealCount + '/2';
+    /* 安卓往往只允许一个硬解实例：先把 <video> 彻底摘干净再重开，
+       否则新管道可能拿到一个已经失效的 decoder */
+    try { v.pause(); } catch (e) {}
+    try { v.removeAttribute('src'); v.load(); } catch (e) {}
+    var mySes = sesId;
+    setTimeout(function () {
+      if (nativeMode || mySes !== sesId) return;
+      mseStart(at);
+    }, 600);
+    return;
+  }
+  $('busy').hidden = true;
+  showHint('MSE 解码器一直没出画面（' + why + '）。可点「重试 MSE」再试，或改用「切原生」。');
+}
+
 function mseStart(at) {
   teardown();
   nativeMode = false;
   pendingSeek = at || 0;
   rebuildPending = true;
+  diagStats.segs = 0;
+  diagStats.appends = 0;
+  diagStats.bytes = 0;
+  diagStats.ms = 0;
+  mseBusy = 0;
+  mseOpened = false;
   var myId = sesId;
   ms = new MSE_CTOR();
   v.controls = false;
@@ -2474,14 +3347,19 @@ function mseStart(at) {
   if (IS_MANAGED) { try { v.disableRemotePlayback = true; } catch (e) {} }
   v.removeAttribute('src');
   v.src = URL.createObjectURL(ms);
+  note('mseStart');
   $('paused').hidden = true;
   $('busy').hidden = false;
   $('busy').textContent = at > 0.05 ? ('正在跳转到 ' + fmtTime(at) + '…') : '正在初始化播放器…';
   $('tag').textContent = 'MSE';
   $('tag').className = 'mse';
+  $('hintNative').hidden = false;
+  $('hintRetry').hidden = false;
 
   ms.addEventListener('sourceopen', function () {
     if (myId !== sesId) return;
+    mseOpened = true;
+    note('sourceopen');
     try { ms.duration = info.duration; } catch (e) {}
     buildBuffers(myId, at || 0);
   }, { once: true });
@@ -2490,8 +3368,9 @@ function mseStart(at) {
 function buildBuffers(myId, at) {
   var order = [];
   var vt = null, atr = null;
-  for (var i = 0; i < info.tracks.length; i++) {
-    var t = info.tracks[i];
+  var list = info.tracks || [];
+  for (var i = 0; i < list.length; i++) {
+    var t = list[i];
     if (t.kind === 'video' && !vt) vt = t;
     if (t.kind === 'audio' && !atr) atr = t;
   }
@@ -2507,6 +3386,7 @@ function buildBuffers(myId, at) {
     made.push(makeTrack(src, sb, myId));
   }
   tracks = made;
+  startWatch(myId);
   for (var k = 0; k < tracks.length; k++) runTrack(myId, tracks[k], at);
 }
 
@@ -2582,9 +3462,36 @@ function fetchBuf(url) {
     if (!r.ok) return r.json().then(function (d) { throw new Error(d.error || ('HTTP ' + r.status)); },
       function () { throw new Error('HTTP ' + r.status); });
     var next = r.headers.get('X-Seg-Next');
-    return r.arrayBuffer().then(function (buf) {
-      return { buf: buf, next: next === null ? null : parseInt(next, 10) };
-    });
+    var nxt = next === null ? null : parseInt(next, 10);
+    var cntHdr = r.headers.get('X-Seg-Count');
+    var cnt = cntHdr === null ? -1 : parseInt(cntHdr, 10);
+    if (!r.body || !r.body.getReader) {
+      return r.arrayBuffer().then(function (buf) { return { buf: buf, next: nxt, count: cnt }; });
+    }
+    /* 流式读取：慢网时能把“正在下载 xx KB”显示出来，不至于看起来像卡死 */
+    var reader = r.body.getReader();
+    var chunks = [], total = 0, last = 0;
+    function pump() {
+      return reader.read().then(function (step) {
+        if (step.done) {
+          var out = new Uint8Array(total), off = 0;
+          for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+          return { buf: out.buffer, next: nxt, count: cnt };
+        }
+        chunks.push(step.value);
+        total += step.value.length;
+        var now = Date.now();
+        if (now - last > 500) {
+          last = now;
+          if (!nativeMode && bufferedAhead() < 0.5) {
+            $('busy').hidden = false;
+            $('busy').textContent = '正在下载分片… ' + fmtB(total);
+          }
+        }
+        return pump();
+      });
+    }
+    return pump();
   });
 }
 
@@ -2596,6 +3503,7 @@ async function runTrack(myId, tr, at) {
   var dur = Math.min(segSec, 2, maxDur);
   var segCount = 0;
   try {
+    mseBusy++;
     var init = await withTimeout(
       fetch('api/mse/init?path=' + enc(filePath) + '&t=' + tr.info.index, { cache: 'no-store' }),
       15000, '获取初始化段');
@@ -2603,8 +3511,20 @@ async function runTrack(myId, tr, at) {
     var initBuf = await init.arrayBuffer();
     if (myId !== sesId) return;
     await appendBuf(tr.sb, initBuf);
+    mseBusy--;
+    note(tr.info.kind + ' init ok');
     if (myId !== sesId) return;
-
+    /* 安卓解码器要求媒体元素已经“接上”这个 MediaSource（have metadata）
+       才开始喂媒体分片；太早 append 偶尔会被静默丢弃（表现为 buffered 一直为空）。
+       这里最多等 1.2 秒，桌面浏览器通常瞬间满足。 */
+    if (v.readyState < 1) {
+      await Promise.race([
+        new Promise(function (res) { v.addEventListener('loadedmetadata', res, { once: true }); }),
+        sleep(1200)
+      ]);
+      if (myId !== sesId) return;
+    }
+    var emptyStreak = 0;
     while (myId === sesId && !tr.doomed) {
       if (tr.next !== null && tr.next >= tr.info.count) break;
       while (myId === sesId && bufferedAhead() > targetBuf) await sleep(180);
@@ -2622,19 +3542,40 @@ async function runTrack(myId, tr, at) {
         url += '&si=' + tr.next;
       }
       var seg, tStart = performance.now();
+      mseBusy++;
       try {
         seg = await fetchBuf(url);
       } catch (e) {
+        mseBusy--;
         if (e && e.name === 'QuotaExceededError') { evict(); await sleep(120); continue; }
         throw e;
       }
-      if (myId !== sesId) return;
+      if (myId !== sesId) { mseBusy--; return; }
+      if (seg.count === 0) {
+        /* 服务端返回了空分片：不能 append（会把 buffered 搞乱），直接跳过推进 */
+        mseBusy--;
+        emptyStreak++;
+        note(tr.info.kind + ' 空分片#' + segCount);
+        tr.next = seg.next;
+        if (tr.next === null) tr.next = tr.info.count;
+        if (emptyStreak >= 8) {
+          showHint('服务端连续返回空分片（该文件的样本表可能异常），可点「重试 MSE」或「切原生」。');
+          return;
+        }
+        continue;
+      }
+      emptyStreak = 0;
       try {
         await appendBuf(tr.sb, seg.buf);
+        diagStats.appends++;
       } catch (e) {
+        mseBusy--;
         if (e && e.name === 'QuotaExceededError') { evict(); await sleep(150); continue; }
         throw e;
       }
+      mseBusy--;
+      note(tr.info.kind + ' seg#' + segCount + ' ok');
+      try { diagStats.bufDur = v.buffered.length ? (v.buffered.end(v.buffered.length - 1) - v.buffered.start(0)) : 0; } catch (e) {}
       // 按实际下载耗时自适应片长：慢则缩短（最低 1s），快则拉长，但不超过 maxDur（体积上限）
       var cost = (performance.now() - tStart) / 1000;
       if (cost > 3) dur = Math.max(1, dur - 1);
@@ -2710,6 +3651,8 @@ function nativeStart(at, reason) {
   $('tag').className = 'native';
   $('busy').hidden = true;
   $('paused').hidden = true;
+  $('hintNative').hidden = true;
+  $('hintRetry').hidden = true;
   if (reason) { showHint(reason); toast(reason, 5000); }
   if (at > 0.05) {
     v.addEventListener('loadedmetadata', function once() {
@@ -2744,15 +3687,24 @@ function renderDiag() {
   var q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
   out.push('实时: t=' + v.currentTime.toFixed(2) + 's   缓冲余量=' + bufferedAhead().toFixed(1) + 's   ' +
     '区间=' + (ranges.length ? ranges.join(', ') : '空'));
-  out.push('分片: 已拉 ' + diagStats.segs + ' 个   最后一片 ' + fmtB(diagStats.bytes) + ' / ' + diagStats.ms + 'ms');
+  out.push('首帧: ' + (gotFrame ? '已出' : '未出') + '   看门狗: ' + (mseWatch ? '监视中' : '未运行') + '   自愈次数: ' + mseHealCount);
+  var sbInfo = tracks.map(function (t) {
+    return t.info.kind + '(buf=' + (t.sb ? t.sb.buffered.length : '-') + ',upd=' + (t.sb ? t.sb.updating : '-') + ')';
+  }).join(' ');
+  out.push('管道: tracks=' + tracks.length + '  ' + (sbInfo || '无') +
+    '  v.error=' + (v.error ? v.error.code : '-') + '  net=' + v.networkState + '  ms=' + (ms ? ms.readyState : '无'));
+  out.push('管道2: sb=' + (ms && ms.sourceBuffers ? ms.sourceBuffers.length : '-') +
+    '  sourceopen=' + (mseOpened ? '是' : '否') + '  在途=' + mseBusy + '  最后动作=' + (mseEvent || '无'));
+  out.push('分片: 已拉 ' + diagStats.segs + ' 个   最后一片 ' + fmtB(diagStats.bytes) + ' / ' + diagStats.ms + 'ms   append 成功 ' + diagStats.appends + ' 次   append 后缓冲 ' + diagStats.bufDur.toFixed(1) + 's');
   out.push('等待(waiting) ' + diagStats.waits + ' 次   ' +
     (q ? ('解码帧 ' + q.totalVideoFrames + '，掉帧 ' + q.droppedVideoFrames) : ''));
   if (info) {
     out.push('文件: ' + info.name + '   容器=' + info.container + '   mse=' + info.mse +
-      '   码率 ' + (info.bitrate / 1e6).toFixed(2) + ' Mbps');
+      '   码率 ' + ((info.bitrate || 0) / 1e6).toFixed(2) + ' Mbps');
     if (info.reason) out.push('服务端原因: ' + info.reason);
-    for (var i = 0; i < info.tracks.length; i++) {
-      var t = info.tracks[i];
+    var tlist = info.tracks || [];
+    for (var i = 0; i < tlist.length; i++) {
+      var t = tlist[i];
       var sup = 'n/a';
       try { sup = (MSE_CTOR && MSE_CTOR.isTypeSupported) ? MSE_CTOR.isTypeSupported(t.mime) : false; }
       catch (e) { sup = '抛异常'; }
@@ -2858,6 +3810,16 @@ function bindUI() {
     else toast('当前浏览器不支持全屏');
   };
   $('hintClose').onclick = hideHint;
+  $('hintRetry').onclick = function () {
+    if (nativeMode) return;
+    hideHint();
+    mseHealCount = 0;
+    mseStart(currentPos());
+  };
+  $('hintNative').onclick = function () {
+    if (nativeMode) return;
+    nativeStart(currentPos(), '已手动切换到原生播放器');
+  };
   $('hintDiag').onclick = toggleDiag;
   /* 点进度条下方那个 MSE/原生播放 徽标即可开/关诊断面板（平板上没有控制台时用） */
   $('tag').onclick = toggleDiag;
@@ -2913,14 +3875,15 @@ function bindUI() {
     else if (k === 'l' || k === 'L') { seekTo(currentPos() + 10); }
   });
 
-  v.addEventListener('timeupdate', function () { paint(); });
+  v.addEventListener('timeupdate', function () { paint(); if (v.currentTime > 0.03) { gotFrame = true; stopWatch(); } });
   v.addEventListener('progress', paint);
   v.addEventListener('play', function () { $('paused').hidden = true; paint(); });
+  v.addEventListener('loadeddata', function () { gotFrame = true; stopWatch(); });
   v.addEventListener('pause', paint);
   v.addEventListener('durationchange', paint);
   v.addEventListener('ended', function () { paint(); });
   v.addEventListener('waiting', function () { diagStats.waits++; if (!nativeMode) $('busy').hidden = false; });
-  v.addEventListener('playing', function () { $('busy').hidden = true; $('paused').hidden = true; if (!nativeMode) hideHint(); });
+  v.addEventListener('playing', function () { gotFrame = true; stopWatch(); $('busy').hidden = true; $('paused').hidden = true; if (!nativeMode) hideHint(); });
   v.addEventListener('canplay', function () { $('busy').hidden = true; });
   v.addEventListener('error', function () {
     if (nativeMode && v.error) {
@@ -3284,10 +4247,11 @@ function setPasswordInteractive() {
         console.log('两次输入不一致，请重试');
       }
       cfg.username = user;
-      cfg.passwordHash = hashPassword(pw);
-      cfg.passwordIsDefault = false;
+      if (cfg.passwordEncrypted) { cfg.passwordHash = hashPassword(pw); cfg.password = ''; }
+      else { cfg.password = pw; cfg.passwordHash = ''; }
       saveConfig();
-      console.log('已保存到 ' + CONFIG_PATH);
+      console.log('已保存到 ' + CONFIG_PATH +
+        (cfg.passwordEncrypted ? '（加密存储，无法找回明文）' : '（明文存储）'));
       rl.close();
       process.exit(0);
     } catch (e) {
@@ -3313,14 +4277,6 @@ function main() {
   } catch {
     console.error('[配置错误] root 目录不存在：' + ROOT);
     process.exit(1);
-  }
-
-  if (cfg.passwordIsDefault) {
-    console.log('==========================================================');
-    console.log('[提醒] 当前使用默认密码（账号 ' + cfg.username + '）。');
-    console.log('        建议登录网页后点击「修改密码」更改，');
-    console.log('        或运行：node file-server.js --set-password');
-    console.log('==========================================================');
   }
 
   const server = http.createServer((req, res) => {
@@ -3355,6 +4311,7 @@ function main() {
     console.log('  共享目录： ' + ROOT);
     console.log('  匿名    ： 浏览目录' + (cfg.anonymousMedia ? '、媒体直链播放' : '') + '（其余访问/下载需登录）');
     console.log('  登录后  ： 上传 / 下载 / 新建文件夹 / 重命名 / 删除');
+    console.log('  密码    ： ' + (cfg.passwordEncrypted ? '加密存储（哈希，无法找回）' : '明文存储（可在设置里加密）'));
     console.log('  配置    ： ' + CONFIG_PATH);
     console.log('  日志    ： ' + LOG_PATH);
     console.log('==========================================================');

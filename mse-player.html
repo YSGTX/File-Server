@@ -71,6 +71,8 @@ body{margin:0;background:#0b0d10;color:#e6edf3;font:14px/1.5 "Segoe UI","Microso
 <body>
 <div id="hint" hidden>
   <span id="hintText"></span>
+  <a id="hintRetry" href="javascript:void(0)" title="重新初始化 MSE 解码管道">重试 MSE</a>
+  <a id="hintNative" href="javascript:void(0)" title="用浏览器原生播放器播放">切原生</a>
   <a id="hintDiag" href="javascript:void(0)">诊断</a>
   <a id="hintClose" href="javascript:void(0)" title="关闭提示">×</a>
 </div>
@@ -152,7 +154,16 @@ var dragging = false;
 var toastTimer = null;
 var stallTimer = null;
 /* 诊断面板用的实时计数 */
-var diagStats = { segs: 0, bytes: 0, ms: 0, waits: 0 };
+var diagStats = { segs: 0, bytes: 0, ms: 0, waits: 0, appends: 0, bufDur: 0 };
+/* MSE 看门狗：某些浏览器 isTypeSupported 返回 true，实际解码不出帧（append 成功但 buffered 一直是空），
+   这时自动切回原生播放器 */
+var mseWatch = null, watchStart = 0, gotFrame = false;
+var mseHealCount = 0;
+/* 正在进行的网络/写入操作数：>0 时看门狗不判故障，避免慢网被误判成“解码器坏了” */
+var mseBusy = 0;
+var mseOpened = false;
+var mseEvent = '';
+function note(ev) { mseEvent = ev + ' @' + Math.round((Date.now() - watchStart) / 100) / 10 + 's'; }
 
 function enc(s) { return encodeURIComponent(s); }
 function sleep(ms2) { return new Promise(function (r) { setTimeout(r, ms2); }); }
@@ -181,7 +192,7 @@ function fail(title, msg) {
 
 function retry() {
   $('err').hidden = true;
-  if (info && info.mse) { nativeMode = false; mseStart(pendingSeek || 0); }
+  if (info && info.mse) { nativeMode = false; mseHealCount = 0; mseStart(pendingSeek || 0); }
   else nativeStart(pendingSeek || 0);
 }
 
@@ -220,9 +231,10 @@ function loadInfo() {
 
 function initTracks() {
   var vTrack = null, aTrack = null;
-  for (var i = 0; i < info.tracks.length; i++) {
-    if (info.tracks[i].kind === 'video' && !vTrack) vTrack = info.tracks[i];
-    if (info.tracks[i].kind === 'audio' && !aTrack) aTrack = info.tracks[i];
+  var list = info.tracks || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].kind === 'video' && !vTrack) vTrack = list[i];
+    if (list[i].kind === 'audio' && !aTrack) aTrack = list[i];
   }
   var canMse = !!MSE_CTOR && (!!vTrack || !!aTrack);
   if (!FORCE_NATIVE && info.mse && canMse) {
@@ -233,6 +245,7 @@ function initTracks() {
     $('tag').textContent = 'MSE';
     $('tag').className = 'mse';
     mseRetries = 0;
+    mseHealCount = 0;
     mseStart(0);
   } else {
     var why = info.reason || '';
@@ -246,6 +259,7 @@ function initTracks() {
 
 function teardown() {
   sesId++;
+  stopWatch();
   tracks.forEach(function (t) {
     if (!t.sb) return;
     try { t.sb.abort(); } catch (e) {}
@@ -258,11 +272,87 @@ function teardown() {
   try { if (v.src) URL.revokeObjectURL(v.src); } catch (e) {}
 }
 
+/* ---------- MSE 看门狗 ---------- */
+/* 安卓微信/部分 WebView 里 isTypeSupported('hvc1') 返回 true，
+   偶尔 appendBuffer 后 buffered 始终为空、解码 0 帧（第一帧永远不来），
+   过一会儿或重开一次管道又能播——所以这里**只重启 MSE**，不切原生。 */
+function startWatch(myId) {
+  stopWatch();
+  watchStart = Date.now();
+  gotFrame = false;
+  note('看门狗启动');
+  /* sourceopen 迟迟不来才可能是真卡住；注意不要在这里清 mseOpened，
+     它由 sourceopen 回调设置，清掉会误判（buildBuffers 就是在 sourceopen 里调的）。 */
+  setTimeout(function () {
+    if (nativeMode || myId !== sesId || mseOpened || gotFrame || mseBusy > 0) return;
+    if (mseHealCount < 2) {
+      note('sourceopen 超时');
+      healMse(myId, 'MediaSource 没能打开');
+    }
+  }, 4000);
+  mseWatch = setInterval(function () {
+    if (nativeMode || !ms || myId !== sesId) { stopWatch(); return; }
+    if (gotFrame) { stopWatch(); return; }
+    /* 有分片正在下载/写入时一律不算故障（慢网下首片可能要几十秒） */
+    if (mseBusy > 0) { return; }
+    var el = Date.now() - watchStart;
+    var hasBuf = false;
+    try { hasBuf = v.buffered.length > 0; } catch (e) {}
+    if (diagStats.appends >= 3 && !hasBuf) {
+      healMse(myId, '分片收下了但缓冲仍是空的');
+      return;
+    }
+    if (el > 25000 && !hasBuf) {
+      healMse(myId, '25 秒内没有任何缓冲数据');
+      return;
+    }
+    if (el > 30000) {
+      healMse(myId, '30 秒内没出画面');
+      return;
+    }
+  }, 800);
+}
+function stopWatch() {
+  if (mseWatch) { clearInterval(mseWatch); mseWatch = null; }
+}
+
+/* 只重启 MSE 管道（不动原生）。最多自愈 2 次，之后停在提示条上让用户决定。 */
+function healMse(myId, why) {
+  stopWatch();
+  if (nativeMode || myId !== sesId) return;
+  if (mseHealCount < 2) {
+    mseHealCount++;
+    var at = currentPos();
+    /* 立刻作废旧会话：旧管道里还没返回的 append 失败时就不会再触发“切原生” */
+    sesId++;
+    $('busy').hidden = false;
+    $('busy').textContent = '解码器没响应（' + why + '），正在重启 MSE…' + mseHealCount + '/2';
+    /* 安卓往往只允许一个硬解实例：先把 <video> 彻底摘干净再重开，
+       否则新管道可能拿到一个已经失效的 decoder */
+    try { v.pause(); } catch (e) {}
+    try { v.removeAttribute('src'); v.load(); } catch (e) {}
+    var mySes = sesId;
+    setTimeout(function () {
+      if (nativeMode || mySes !== sesId) return;
+      mseStart(at);
+    }, 600);
+    return;
+  }
+  $('busy').hidden = true;
+  showHint('MSE 解码器一直没出画面（' + why + '）。可点「重试 MSE」再试，或改用「切原生」。');
+}
+
 function mseStart(at) {
   teardown();
   nativeMode = false;
   pendingSeek = at || 0;
   rebuildPending = true;
+  diagStats.segs = 0;
+  diagStats.appends = 0;
+  diagStats.bytes = 0;
+  diagStats.ms = 0;
+  mseBusy = 0;
+  mseOpened = false;
   var myId = sesId;
   ms = new MSE_CTOR();
   v.controls = false;
@@ -270,14 +360,19 @@ function mseStart(at) {
   if (IS_MANAGED) { try { v.disableRemotePlayback = true; } catch (e) {} }
   v.removeAttribute('src');
   v.src = URL.createObjectURL(ms);
+  note('mseStart');
   $('paused').hidden = true;
   $('busy').hidden = false;
   $('busy').textContent = at > 0.05 ? ('正在跳转到 ' + fmtTime(at) + '…') : '正在初始化播放器…';
   $('tag').textContent = 'MSE';
   $('tag').className = 'mse';
+  $('hintNative').hidden = false;
+  $('hintRetry').hidden = false;
 
   ms.addEventListener('sourceopen', function () {
     if (myId !== sesId) return;
+    mseOpened = true;
+    note('sourceopen');
     try { ms.duration = info.duration; } catch (e) {}
     buildBuffers(myId, at || 0);
   }, { once: true });
@@ -286,8 +381,9 @@ function mseStart(at) {
 function buildBuffers(myId, at) {
   var order = [];
   var vt = null, atr = null;
-  for (var i = 0; i < info.tracks.length; i++) {
-    var t = info.tracks[i];
+  var list = info.tracks || [];
+  for (var i = 0; i < list.length; i++) {
+    var t = list[i];
     if (t.kind === 'video' && !vt) vt = t;
     if (t.kind === 'audio' && !atr) atr = t;
   }
@@ -303,6 +399,7 @@ function buildBuffers(myId, at) {
     made.push(makeTrack(src, sb, myId));
   }
   tracks = made;
+  startWatch(myId);
   for (var k = 0; k < tracks.length; k++) runTrack(myId, tracks[k], at);
 }
 
@@ -378,9 +475,36 @@ function fetchBuf(url) {
     if (!r.ok) return r.json().then(function (d) { throw new Error(d.error || ('HTTP ' + r.status)); },
       function () { throw new Error('HTTP ' + r.status); });
     var next = r.headers.get('X-Seg-Next');
-    return r.arrayBuffer().then(function (buf) {
-      return { buf: buf, next: next === null ? null : parseInt(next, 10) };
-    });
+    var nxt = next === null ? null : parseInt(next, 10);
+    var cntHdr = r.headers.get('X-Seg-Count');
+    var cnt = cntHdr === null ? -1 : parseInt(cntHdr, 10);
+    if (!r.body || !r.body.getReader) {
+      return r.arrayBuffer().then(function (buf) { return { buf: buf, next: nxt, count: cnt }; });
+    }
+    /* 流式读取：慢网时能把“正在下载 xx KB”显示出来，不至于看起来像卡死 */
+    var reader = r.body.getReader();
+    var chunks = [], total = 0, last = 0;
+    function pump() {
+      return reader.read().then(function (step) {
+        if (step.done) {
+          var out = new Uint8Array(total), off = 0;
+          for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+          return { buf: out.buffer, next: nxt, count: cnt };
+        }
+        chunks.push(step.value);
+        total += step.value.length;
+        var now = Date.now();
+        if (now - last > 500) {
+          last = now;
+          if (!nativeMode && bufferedAhead() < 0.5) {
+            $('busy').hidden = false;
+            $('busy').textContent = '正在下载分片… ' + fmtB(total);
+          }
+        }
+        return pump();
+      });
+    }
+    return pump();
   });
 }
 
@@ -392,6 +516,7 @@ async function runTrack(myId, tr, at) {
   var dur = Math.min(segSec, 2, maxDur);
   var segCount = 0;
   try {
+    mseBusy++;
     var init = await withTimeout(
       fetch(U('/api/mse/init?path=' + enc(filePath) + '&t=' + tr.info.index), { cache: 'no-store' }),
       15000, '获取初始化段');
@@ -399,8 +524,20 @@ async function runTrack(myId, tr, at) {
     var initBuf = await init.arrayBuffer();
     if (myId !== sesId) return;
     await appendBuf(tr.sb, initBuf);
+    mseBusy--;
+    note(tr.info.kind + ' init ok');
     if (myId !== sesId) return;
-
+    /* 安卓解码器要求媒体元素已经“接上”这个 MediaSource（have metadata）
+       才开始喂媒体分片；太早 append 偶尔会被静默丢弃（表现为 buffered 一直为空）。
+       这里最多等 1.2 秒，桌面浏览器通常瞬间满足。 */
+    if (v.readyState < 1) {
+      await Promise.race([
+        new Promise(function (res) { v.addEventListener('loadedmetadata', res, { once: true }); }),
+        sleep(1200)
+      ]);
+      if (myId !== sesId) return;
+    }
+    var emptyStreak = 0;
     while (myId === sesId && !tr.doomed) {
       if (tr.next !== null && tr.next >= tr.info.count) break;
       while (myId === sesId && bufferedAhead() > targetBuf) await sleep(180);
@@ -418,19 +555,40 @@ async function runTrack(myId, tr, at) {
         url += '&si=' + tr.next;
       }
       var seg, tStart = performance.now();
+      mseBusy++;
       try {
         seg = await fetchBuf(url);
       } catch (e) {
+        mseBusy--;
         if (e && e.name === 'QuotaExceededError') { evict(); await sleep(120); continue; }
         throw e;
       }
-      if (myId !== sesId) return;
+      if (myId !== sesId) { mseBusy--; return; }
+      if (seg.count === 0) {
+        /* 服务端返回了空分片：不能 append（会把 buffered 搞乱），直接跳过推进 */
+        mseBusy--;
+        emptyStreak++;
+        note(tr.info.kind + ' 空分片#' + segCount);
+        tr.next = seg.next;
+        if (tr.next === null) tr.next = tr.info.count;
+        if (emptyStreak >= 8) {
+          showHint('服务端连续返回空分片（该文件的样本表可能异常），可点「重试 MSE」或「切原生」。');
+          return;
+        }
+        continue;
+      }
+      emptyStreak = 0;
       try {
         await appendBuf(tr.sb, seg.buf);
+        diagStats.appends++;
       } catch (e) {
+        mseBusy--;
         if (e && e.name === 'QuotaExceededError') { evict(); await sleep(150); continue; }
         throw e;
       }
+      mseBusy--;
+      note(tr.info.kind + ' seg#' + segCount + ' ok');
+      try { diagStats.bufDur = v.buffered.length ? (v.buffered.end(v.buffered.length - 1) - v.buffered.start(0)) : 0; } catch (e) {}
       // 按实际下载耗时自适应片长：慢则缩短（最低 1s），快则拉长，但不超过 maxDur（体积上限）
       var cost = (performance.now() - tStart) / 1000;
       if (cost > 3) dur = Math.max(1, dur - 1);
@@ -506,6 +664,8 @@ function nativeStart(at, reason) {
   $('tag').className = 'native';
   $('busy').hidden = true;
   $('paused').hidden = true;
+  $('hintNative').hidden = true;
+  $('hintRetry').hidden = true;
   if (reason) { showHint(reason); toast(reason, 5000); }
   if (at > 0.05) {
     v.addEventListener('loadedmetadata', function once() {
@@ -540,15 +700,24 @@ function renderDiag() {
   var q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
   out.push('实时: t=' + v.currentTime.toFixed(2) + 's   缓冲余量=' + bufferedAhead().toFixed(1) + 's   ' +
     '区间=' + (ranges.length ? ranges.join(', ') : '空'));
-  out.push('分片: 已拉 ' + diagStats.segs + ' 个   最后一片 ' + fmtB(diagStats.bytes) + ' / ' + diagStats.ms + 'ms');
+  out.push('首帧: ' + (gotFrame ? '已出' : '未出') + '   看门狗: ' + (mseWatch ? '监视中' : '未运行') + '   自愈次数: ' + mseHealCount);
+  var sbInfo = tracks.map(function (t) {
+    return t.info.kind + '(buf=' + (t.sb ? t.sb.buffered.length : '-') + ',upd=' + (t.sb ? t.sb.updating : '-') + ')';
+  }).join(' ');
+  out.push('管道: tracks=' + tracks.length + '  ' + (sbInfo || '无') +
+    '  v.error=' + (v.error ? v.error.code : '-') + '  net=' + v.networkState + '  ms=' + (ms ? ms.readyState : '无'));
+  out.push('管道2: sb=' + (ms && ms.sourceBuffers ? ms.sourceBuffers.length : '-') +
+    '  sourceopen=' + (mseOpened ? '是' : '否') + '  在途=' + mseBusy + '  最后动作=' + (mseEvent || '无'));
+  out.push('分片: 已拉 ' + diagStats.segs + ' 个   最后一片 ' + fmtB(diagStats.bytes) + ' / ' + diagStats.ms + 'ms   append 成功 ' + diagStats.appends + ' 次   append 后缓冲 ' + diagStats.bufDur.toFixed(1) + 's');
   out.push('等待(waiting) ' + diagStats.waits + ' 次   ' +
     (q ? ('解码帧 ' + q.totalVideoFrames + '，掉帧 ' + q.droppedVideoFrames) : ''));
   if (info) {
     out.push('文件: ' + info.name + '   容器=' + info.container + '   mse=' + info.mse +
-      '   码率 ' + (info.bitrate / 1e6).toFixed(2) + ' Mbps');
+      '   码率 ' + ((info.bitrate || 0) / 1e6).toFixed(2) + ' Mbps');
     if (info.reason) out.push('服务端原因: ' + info.reason);
-    for (var i = 0; i < info.tracks.length; i++) {
-      var t = info.tracks[i];
+    var tlist = info.tracks || [];
+    for (var i = 0; i < tlist.length; i++) {
+      var t = tlist[i];
       var sup = 'n/a';
       try { sup = (MSE_CTOR && MSE_CTOR.isTypeSupported) ? MSE_CTOR.isTypeSupported(t.mime) : false; }
       catch (e) { sup = '抛异常'; }
@@ -654,6 +823,16 @@ function bindUI() {
     else toast('当前浏览器不支持全屏');
   };
   $('hintClose').onclick = hideHint;
+  $('hintRetry').onclick = function () {
+    if (nativeMode) return;
+    hideHint();
+    mseHealCount = 0;
+    mseStart(currentPos());
+  };
+  $('hintNative').onclick = function () {
+    if (nativeMode) return;
+    nativeStart(currentPos(), '已手动切换到原生播放器');
+  };
   $('hintDiag').onclick = toggleDiag;
   /* 点进度条下方那个 MSE/原生播放 徽标即可开/关诊断面板（平板上没有控制台时用） */
   $('tag').onclick = toggleDiag;
@@ -709,14 +888,15 @@ function bindUI() {
     else if (k === 'l' || k === 'L') { seekTo(currentPos() + 10); }
   });
 
-  v.addEventListener('timeupdate', function () { paint(); });
+  v.addEventListener('timeupdate', function () { paint(); if (v.currentTime > 0.03) { gotFrame = true; stopWatch(); } });
   v.addEventListener('progress', paint);
   v.addEventListener('play', function () { $('paused').hidden = true; paint(); });
+  v.addEventListener('loadeddata', function () { gotFrame = true; stopWatch(); });
   v.addEventListener('pause', paint);
   v.addEventListener('durationchange', paint);
   v.addEventListener('ended', function () { paint(); });
   v.addEventListener('waiting', function () { diagStats.waits++; if (!nativeMode) $('busy').hidden = false; });
-  v.addEventListener('playing', function () { $('busy').hidden = true; $('paused').hidden = true; if (!nativeMode) hideHint(); });
+  v.addEventListener('playing', function () { gotFrame = true; stopWatch(); $('busy').hidden = true; $('paused').hidden = true; if (!nativeMode) hideHint(); });
   v.addEventListener('canplay', function () { $('busy').hidden = true; });
   v.addEventListener('error', function () {
     if (nativeMode && v.error) {
